@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "forma-cli"
-version = "0.4.2"
+version = "0.5.0-art.8"
 dependencies = [
  "forma-core",
  "forma-lang",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "forma-core"
-version = "0.4.2"
+version = "0.5.0-art.8"
 dependencies = [
  "image-webp",
  "jpeg-encoder",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "forma-lang"
-version = "0.4.2"
+version = "0.5.0-art.8"
 dependencies = [
  "forma-core",
  "serde",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "forma-mcp"
-version = "0.4.2"
+version = "0.5.0-art.8"
 dependencies = [
  "forma-core",
  "forma-lang",

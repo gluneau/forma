@@ -13,7 +13,7 @@ use std::process::{self, Command};
 
 fn print_help() {
     println!(
-        "forma 0.4.2 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
+        "forma {} — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
          \n\
          USAGE:\n\
            forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
@@ -37,7 +37,8 @@ fn print_help() {
            forma --help\n\
          \n\
          Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
-         emits compact spatial/topological diagnostics to stdout, and exports deterministically."
+         emits compact spatial/topological diagnostics to stdout, and exports deterministically.",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -319,7 +320,7 @@ fn main() {
 
     match args[0].as_str() {
         "version" | "--version" | "-V" => {
-            println!("forma 0.4.2");
+            println!("forma {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         "spec" => {
