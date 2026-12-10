@@ -67,7 +67,7 @@ fn print_help() {
            sculta-cad hardware [<M2..M12>] [--json]\n\
            sculta-cad params <script.sculta> [--set <name>=<val>]... [--no-bounds] [--out <path>] [--view <v>] [--size <px>] [--json]\n\
            sculta-cad probe <file.(sculta|step|glb|obj|stl)> --point <x,y,z> [--part <name>] [--json]\n\
-           sculta-cad --mcp\n\
+           sculta-cad --mcp [--root DIR]...   (or SCULTA_MCP_ROOT=DIR[:DIR]) limit MCP file access to DIR\n\
            sculta-cad --version\n\
            sculta-cad --help",
         env!("CARGO_PKG_VERSION")
@@ -85,7 +85,17 @@ fn main() {
         return;
     }
     if args[0] == "--mcp" {
-        if let Err(e) = mcp::run_stdio_server() {
+        let roots = match sculta_core::fs_roots::parse_mcp_root_args(
+            &args[1..],
+            std::env::var(sculta_core::fs_roots::ROOT_ENV).ok(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: {e}");
+                process::exit(ExitCode::UsageErr as i32);
+            }
+        };
+        if let Err(e) = mcp::run_stdio_server_with_roots(&roots) {
             eprintln!("error: MCP stdio I/O failed: {e}");
             process::exit(ExitCode::RuntimeErr as i32);
         }

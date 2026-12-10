@@ -1,0 +1,3 @@
+n = 24
+f = cyl(5, 1, segs=96) | cut(cyl(2, 2, segs=64)) | cut(cyl(0.2, 2), at=[(3.5*cos(2*pi*i/n), 3.5*sin(2*pi*i/n), 0) for i in range(n)])
+f = f | cut(cyl(0.12, 2), at=[(4.4*cos(2*pi*i/48), 4.4*sin(2*pi*i/48), 0) for i in range(48)])

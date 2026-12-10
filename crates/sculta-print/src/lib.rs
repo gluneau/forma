@@ -41,7 +41,7 @@ use sculta_core::math::{Aabb, Vec3};
 use sculta_core::{PolyMesh, Scene, Unit};
 use sculta_lang::{eval_script, Dialect};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PRINTER_ID: &str = "bambu_p1s";
 
@@ -354,8 +354,19 @@ impl LoadedInput {
 }
 
 pub fn load_sculta_script(src: &str, label: &str) -> Result<LoadedInput> {
+    load_sculta_script_with_roots(src, label, &[])
+}
+
+/// Like [`load_sculta_script`], but `load()`/`import()` inside the script may only read files
+/// under `roots` (empty = unrestricted).
+pub fn load_sculta_script_with_roots(
+    src: &str,
+    label: &str,
+    roots: &[PathBuf],
+) -> Result<LoadedInput> {
     let mut scene = Scene::new();
     scene.strict_manifold = false;
+    scene.set_fs_import_roots(roots.to_vec());
     eval_script(&mut scene, Dialect::Pipe, src).map_err(PrintError::Lang)?;
     if scene.placed_nodes().next().is_none() {
         return Err(PrintError::InvalidMesh(
@@ -781,6 +792,17 @@ fn looks_like_file_path(input: &str) -> bool {
 }
 
 pub fn load_input_path(path_or_stdin: &str) -> Result<LoadedInput> {
+    load_input_path_with_roots(path_or_stdin, &[])
+}
+
+fn check_root(roots: &[PathBuf], p: &str, what: &str) -> Result<()> {
+    sculta_core::fs_roots::check_inside_roots(roots, p, what)
+        .map_err(|e| PrintError::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)))
+}
+
+/// Like [`load_input_path`], but the file (and any `load()` in a `.sculta` script) must be
+/// under `roots` (empty = unrestricted). Stdin (`-`) is never limited.
+pub fn load_input_path_with_roots(path_or_stdin: &str, roots: &[PathBuf]) -> Result<LoadedInput> {
     if path_or_stdin == "-" {
         let mut buf = Vec::new();
         std::io::stdin().read_to_end(&mut buf)?;
@@ -800,10 +822,11 @@ pub fn load_input_path(path_or_stdin: &str) -> Result<LoadedInput> {
             if looks_like_obj(text) {
                 return load_mesh_bytes(&buf, "obj", "stdin");
             }
-            return load_sculta_script(text, "stdin");
+            return load_sculta_script_with_roots(text, "stdin", roots);
         }
         return load_mesh_bytes(&buf, "stl", "stdin");
     }
+    check_root(roots, path_or_stdin, "input path")?;
 
     let path = Path::new(path_or_stdin);
     let ext = path
@@ -820,7 +843,7 @@ pub fn load_input_path(path_or_stdin: &str) -> Result<LoadedInput> {
     match ext.as_str() {
         "sculta" => {
             let src = std::fs::read_to_string(path)?;
-            load_sculta_script(&src, stem)
+            load_sculta_script_with_roots(&src, stem, roots)
         }
         "stl" | "obj" | "glb" => {
             let bytes = std::fs::read(path)?;
@@ -838,6 +861,12 @@ pub fn load_input_path(path_or_stdin: &str) -> Result<LoadedInput> {
 }
 
 pub fn load_input_or_inline(input: &str) -> Result<LoadedInput> {
+    load_input_or_inline_with_roots(input, &[])
+}
+
+/// Like [`load_input_or_inline`], but file inputs and `load()` inside scripts must be under
+/// `roots` (empty = unrestricted).
+pub fn load_input_or_inline_with_roots(input: &str, roots: &[PathBuf]) -> Result<LoadedInput> {
     if input == "-" {
         return Err(PrintError::InvalidMesh(
             "stdin '-' is not supported in MCP mode".into(),
@@ -848,16 +877,16 @@ pub fn load_input_or_inline(input: &str) -> Result<LoadedInput> {
     }
     let path = Path::new(input);
     if path.is_file() || looks_like_file_path(input) {
-        return load_input_path(input);
+        return load_input_path_with_roots(input, roots);
     }
     if input.contains('\n')
         || input.contains('=')
         || input.contains('|')
         || input.contains('(')
     {
-        return load_sculta_script(input, "inline");
+        return load_sculta_script_with_roots(input, "inline", roots);
     }
-    load_input_path(input)
+    load_input_path_with_roots(input, roots)
 }
 
 #[cfg(test)]

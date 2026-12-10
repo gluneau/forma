@@ -54,7 +54,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p sculta-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/sculta_wasm.wasm wasm/sculta.wasm && (command -v wasm-opt >/dev/null 2>&1 && wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int wasm/sculta.wasm -o wasm/sculta.wasm || true)",
+    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home -C target-feature=+simd128\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p sculta-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/sculta_wasm.wasm wasm/sculta.wasm && (command -v wasm-opt >/dev/null 2>&1 && wasm-opt -Oz --enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int wasm/sculta.wasm -o wasm/sculta.wasm || true)",
     "test": "node tests/npm_smoke.mjs"
   },
   "keywords": [

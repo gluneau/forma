@@ -7,6 +7,7 @@
 
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
+use crate::simd::F32x4;
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -82,6 +83,47 @@ impl Framebuffer {
         self.rgb[idx + 2] = b;
     }
 
+    #[inline]
+    fn prep_inv_edx(edx: f32) -> (f32, i8) {
+        if edx > 1e-12 {
+            (1.0 / edx, 1)
+        } else if edx < -1e-12 {
+            (1.0 / edx, -1)
+        } else {
+            (0.0, 0)
+        }
+    }
+
+    #[inline]
+    fn scanline_dx_span(
+        w0_row: f32,
+        w1_row: f32,
+        w2_row: f32,
+        inv_e: [(f32, i8); 3],
+        max_dx: usize,
+    ) -> Option<(usize, usize)> {
+        if max_dx < 8 {
+            return Some((0, max_dx));
+        }
+        let mut lo = 0.0f32;
+        let mut hi = max_dx as f32;
+        for (w, (inv_edx, dir)) in [(w0_row, inv_e[0]), (w1_row, inv_e[1]), (w2_row, inv_e[2])] {
+            if dir > 0 {
+                lo = lo.max((-1e-4 - w) * inv_edx);
+            } else if dir < 0 {
+                hi = hi.min((-1e-4 - w) * inv_edx);
+            } else if w < -1e-4 {
+                return None;
+            }
+        }
+        if lo > hi + 1.0 || hi < -1.0 || lo > max_dx as f32 + 1.0 {
+            return None;
+        }
+        let s0 = (lo.floor() as i32 - 1).max(0) as usize;
+        let s1 = (hi.ceil() as i32 + 1).min(max_dx as i32) as usize;
+        (s0 <= s1).then_some((s0, s1))
+    }
+
     fn raster_tri(
         &mut self,
         p0: [f32; 3],
@@ -113,8 +155,6 @@ impl Framebuffer {
         let inv_area_s = 1.0 / abs_area;
 
         // Precompute exact partial derivatives of w0, w1, w2 wrt px and py (Pineda half-space rasterizer)
-        // w0(px,py) = ((p1.x - px)*(p2.y - py) - (p2.x - px)*(p1.y - py)) * sign
-        //   dw0/dpx = (p1.y - p2.y) * sign,  dw0/dpy = (p2.x - p1.x) * sign
         let e0_dx = (p1[1] - p2[1]) * sign;
         let e0_dy = (p2[0] - p1[0]) * sign;
         let e1_dx = (p2[1] - p0[1]) * sign;
@@ -138,35 +178,82 @@ impl Framebuffer {
         let c0 = color[0];
         let c1 = color[1];
         let c2 = color[2];
+        let color4 = [c0, c1, c2, c0, c1, c2, c0, c1, c2, c0, c1, c2];
+        let neg_eps = F32x4::splat(-1e-4);
+        let e0_dx4 = F32x4::splat(e0_dx * 4.0);
+        let e1_dx4 = F32x4::splat(e1_dx * 4.0);
+        let e2_dx4 = F32x4::splat(e2_dx * 4.0);
+        let dz_dx4 = F32x4::splat(dz_dx * 4.0);
+
         let x0u = x0 as usize;
         let x1u = x1 as usize;
+        let max_dx = x1u - x0u;
+        let inv_e = [
+            Self::prep_inv_edx(e0_dx),
+            Self::prep_inv_edx(e1_dx),
+            Self::prep_inv_edx(e2_dx),
+        ];
         for y in y0..=y1 {
-            let row = y as usize * self.w;
-            let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
-            let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
-            let mut w0 = w0_row;
-            let mut w1 = w1_row;
-            let mut w2 = w2_row;
-            let mut z = z_row;
-            let mut entered = false;
-            for (dx, zslot) in z_slice.iter_mut().enumerate() {
-                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    entered = true;
-                    if z < *zslot {
-                        *zslot = z;
-                        let ci = dx * 3;
-                        rgb_slice[ci] = c0;
-                        rgb_slice[ci + 1] = c1;
-                        rgb_slice[ci + 2] = c2;
+            if let Some((s0, s1)) = Self::scanline_dx_span(w0_row, w1_row, w2_row, inv_e, max_dx) {
+                let row = y as usize * self.w;
+                let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
+                let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+                let dxf = s0 as f32;
+                let mut dx = s0;
+                let end = s1 + 1;
+                if dx + 4 <= end {
+                    let mut w0_v = F32x4::step_from(w0_row + dxf * e0_dx, e0_dx);
+                    let mut w1_v = F32x4::step_from(w1_row + dxf * e1_dx, e1_dx);
+                    let mut w2_v = F32x4::step_from(w2_row + dxf * e2_dx, e2_dx);
+                    let mut z_v = F32x4::step_from(z_row + dxf * dz_dx, dz_dx);
+                    while dx + 4 <= end {
+                        let inside = w0_v.ge(neg_eps).and(w1_v.ge(neg_eps)).and(w2_v.ge(neg_eps));
+                        let zcur = F32x4::load_slice(&z_slice[dx..dx + 4]);
+                        let pass = inside.and(z_v.lt(zcur));
+                        let mask = pass.bitmask();
+                        if mask == 0xF {
+                            z_v.store_slice(&mut z_slice[dx..dx + 4]);
+                            let ci = dx * 3;
+                            rgb_slice[ci..ci + 12].copy_from_slice(&color4);
+                        } else if mask != 0 {
+                            F32x4::select(pass, z_v, zcur).store_slice(&mut z_slice[dx..dx + 4]);
+                            for lane in 0..4 {
+                                if (mask & (1 << lane)) != 0 {
+                                    let ci = (dx + lane) * 3;
+                                    rgb_slice[ci] = c0;
+                                    rgb_slice[ci + 1] = c1;
+                                    rgb_slice[ci + 2] = c2;
+                                }
+                            }
+                        }
+                        w0_v = w0_v + e0_dx4;
+                        w1_v = w1_v + e1_dx4;
+                        w2_v = w2_v + e2_dx4;
+                        z_v = z_v + dz_dx4;
+                        dx += 4;
                     }
-                } else if entered {
-                    // Triangle is convex: once we exit on this scanline we cannot re-enter!
-                    break;
                 }
-                w0 += e0_dx;
-                w1 += e1_dx;
-                w2 += e2_dx;
-                z += dz_dx;
+                if dx < end {
+                    let tf = dx as f32;
+                    let mut w0 = w0_row + tf * e0_dx;
+                    let mut w1 = w1_row + tf * e1_dx;
+                    let mut w2 = w2_row + tf * e2_dx;
+                    let mut z = z_row + tf * dz_dx;
+                    while dx < end {
+                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z < z_slice[dx] {
+                            z_slice[dx] = z;
+                            let ci = dx * 3;
+                            rgb_slice[ci] = c0;
+                            rgb_slice[ci + 1] = c1;
+                            rgb_slice[ci + 2] = c2;
+                        }
+                        w0 += e0_dx;
+                        w1 += e1_dx;
+                        w2 += e2_dx;
+                        z += dz_dx;
+                        dx += 1;
+                    }
+                }
             }
             w0_row += e0_dy;
             w1_row += e1_dy;
@@ -248,40 +335,118 @@ impl Framebuffer {
         let mut g_row = c0[1] + w1_row * dg_dw1 + w2_row * dg_dw2;
         let mut b_row = c0[2] + w1_row * db_dw1 + w2_row * db_dw2;
 
+        let neg_eps = F32x4::splat(-1e-4);
+        let zero4 = F32x4::splat(0.0);
+        let c255_4 = F32x4::splat(255.0);
+        let e0_dx4 = F32x4::splat(e0_dx * 4.0);
+        let e1_dx4 = F32x4::splat(e1_dx * 4.0);
+        let e2_dx4 = F32x4::splat(e2_dx * 4.0);
+        let dz_dx4 = F32x4::splat(dz_dx * 4.0);
+        let dr_dx4 = F32x4::splat(dr_dx * 4.0);
+        let dg_dx4 = F32x4::splat(dg_dx * 4.0);
+        let db_dx4 = F32x4::splat(db_dx * 4.0);
+
         let x0u = x0 as usize;
         let x1u = x1 as usize;
+        let max_dx = x1u - x0u;
+        let inv_e = [
+            Self::prep_inv_edx(e0_dx),
+            Self::prep_inv_edx(e1_dx),
+            Self::prep_inv_edx(e2_dx),
+        ];
         for y in y0..=y1 {
-            let row = y as usize * self.w;
-            let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
-            let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
-            let mut w0 = w0_row;
-            let mut w1 = w1_row;
-            let mut w2 = w2_row;
-            let mut z = z_row;
-            let mut r = r_row;
-            let mut g = g_row;
-            let mut b = b_row;
-            let mut entered = false;
-            for (dx, zslot) in z_slice.iter_mut().enumerate() {
-                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    entered = true;
-                    if z < *zslot {
-                        *zslot = z;
-                        let ci = dx * 3;
-                        rgb_slice[ci] = r.clamp(0.0, 255.0) as u8;
-                        rgb_slice[ci + 1] = g.clamp(0.0, 255.0) as u8;
-                        rgb_slice[ci + 2] = b.clamp(0.0, 255.0) as u8;
+            if let Some((s0, s1)) = Self::scanline_dx_span(w0_row, w1_row, w2_row, inv_e, max_dx) {
+                let row = y as usize * self.w;
+                let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
+                let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+                let dxf = s0 as f32;
+                let mut dx = s0;
+                let end = s1 + 1;
+                if dx + 4 <= end {
+                    let mut w0_v = F32x4::step_from(w0_row + dxf * e0_dx, e0_dx);
+                    let mut w1_v = F32x4::step_from(w1_row + dxf * e1_dx, e1_dx);
+                    let mut w2_v = F32x4::step_from(w2_row + dxf * e2_dx, e2_dx);
+                    let mut z_v = F32x4::step_from(z_row + dxf * dz_dx, dz_dx);
+                    let mut r_v = F32x4::step_from(r_row + dxf * dr_dx, dr_dx);
+                    let mut g_v = F32x4::step_from(g_row + dxf * dg_dx, dg_dx);
+                    let mut b_v = F32x4::step_from(b_row + dxf * db_dx, db_dx);
+                    while dx + 4 <= end {
+                        let inside = w0_v.ge(neg_eps).and(w1_v.ge(neg_eps)).and(w2_v.ge(neg_eps));
+                        let zcur = F32x4::load_slice(&z_slice[dx..dx + 4]);
+                        let pass = inside.and(z_v.lt(zcur));
+                        let mask = pass.bitmask();
+                        if mask != 0 {
+                            if mask == 0xF {
+                                z_v.store_slice(&mut z_slice[dx..dx + 4]);
+                            } else {
+                                F32x4::select(pass, z_v, zcur)
+                                    .store_slice(&mut z_slice[dx..dx + 4]);
+                            }
+                            let ra = r_v.clamp(zero4, c255_4).to_array();
+                            let ga = g_v.clamp(zero4, c255_4).to_array();
+                            let ba = b_v.clamp(zero4, c255_4).to_array();
+                            if mask == 0xF {
+                                let ci = dx * 3;
+                                rgb_slice[ci] = ra[0] as u8;
+                                rgb_slice[ci + 1] = ga[0] as u8;
+                                rgb_slice[ci + 2] = ba[0] as u8;
+                                rgb_slice[ci + 3] = ra[1] as u8;
+                                rgb_slice[ci + 4] = ga[1] as u8;
+                                rgb_slice[ci + 5] = ba[1] as u8;
+                                rgb_slice[ci + 6] = ra[2] as u8;
+                                rgb_slice[ci + 7] = ga[2] as u8;
+                                rgb_slice[ci + 8] = ba[2] as u8;
+                                rgb_slice[ci + 9] = ra[3] as u8;
+                                rgb_slice[ci + 10] = ga[3] as u8;
+                                rgb_slice[ci + 11] = ba[3] as u8;
+                            } else {
+                                for lane in 0..4 {
+                                    if (mask & (1 << lane)) != 0 {
+                                        let ci = (dx + lane) * 3;
+                                        rgb_slice[ci] = ra[lane] as u8;
+                                        rgb_slice[ci + 1] = ga[lane] as u8;
+                                        rgb_slice[ci + 2] = ba[lane] as u8;
+                                    }
+                                }
+                            }
+                        }
+                        w0_v = w0_v + e0_dx4;
+                        w1_v = w1_v + e1_dx4;
+                        w2_v = w2_v + e2_dx4;
+                        z_v = z_v + dz_dx4;
+                        r_v = r_v + dr_dx4;
+                        g_v = g_v + dg_dx4;
+                        b_v = b_v + db_dx4;
+                        dx += 4;
                     }
-                } else if entered {
-                    break;
                 }
-                w0 += e0_dx;
-                w1 += e1_dx;
-                w2 += e2_dx;
-                z += dz_dx;
-                r += dr_dx;
-                g += dg_dx;
-                b += db_dx;
+                if dx < end {
+                    let tf = dx as f32;
+                    let mut w0 = w0_row + tf * e0_dx;
+                    let mut w1 = w1_row + tf * e1_dx;
+                    let mut w2 = w2_row + tf * e2_dx;
+                    let mut z = z_row + tf * dz_dx;
+                    let mut r = r_row + tf * dr_dx;
+                    let mut g = g_row + tf * dg_dx;
+                    let mut b = b_row + tf * db_dx;
+                    while dx < end {
+                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z < z_slice[dx] {
+                            z_slice[dx] = z;
+                            let ci = dx * 3;
+                            rgb_slice[ci] = r.clamp(0.0, 255.0) as u8;
+                            rgb_slice[ci + 1] = g.clamp(0.0, 255.0) as u8;
+                            rgb_slice[ci + 2] = b.clamp(0.0, 255.0) as u8;
+                        }
+                        w0 += e0_dx;
+                        w1 += e1_dx;
+                        w2 += e2_dx;
+                        z += dz_dx;
+                        r += dr_dx;
+                        g += dg_dx;
+                        b += db_dx;
+                        dx += 1;
+                    }
+                }
             }
             w0_row += e0_dy;
             w1_row += e1_dy;
@@ -373,42 +538,106 @@ impl Framebuffer {
         let mut g_row = c0[1] + w1_row * dg_dw1 + w2_row * dg_dw2;
         let mut b_row = c0[2] + w1_row * db_dw1 + w2_row * db_dw2;
 
+        let neg_eps = F32x4::splat(-1e-4);
+        let zero4 = F32x4::splat(0.0);
+        let c255_4 = F32x4::splat(255.0);
+        let e0_dx4 = F32x4::splat(e0_dx * 4.0);
+        let e1_dx4 = F32x4::splat(e1_dx * 4.0);
+        let e2_dx4 = F32x4::splat(e2_dx * 4.0);
+        let dz_dx4 = F32x4::splat(dz_dx * 4.0);
+        let dr_dx4 = F32x4::splat(dr_dx * 4.0);
+        let dg_dx4 = F32x4::splat(dg_dx * 4.0);
+        let db_dx4 = F32x4::splat(db_dx * 4.0);
+
         let x0u = x0 as usize;
         let x1u = x1 as usize;
+        let max_dx = x1u - x0u;
+        let inv_e = [
+            Self::prep_inv_edx(e0_dx),
+            Self::prep_inv_edx(e1_dx),
+            Self::prep_inv_edx(e2_dx),
+        ];
         for y in y0..=y1 {
-            let row = y as usize * self.w;
-            let z_slice = &self.zbuf[row + x0u..=row + x1u];
-            let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
-            let mut w0 = w0_row;
-            let mut w1 = w1_row;
-            let mut w2 = w2_row;
-            let mut z = z_row;
-            let mut r = r_row;
-            let mut g = g_row;
-            let mut b = b_row;
-            let mut entered = false;
-            for (dx, &zslot) in z_slice.iter().enumerate() {
-                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    entered = true;
-                    if z < zslot {
-                        let ci = dx * 3;
-                        let dr = rgb_slice[ci] as f32;
-                        let dg = rgb_slice[ci + 1] as f32;
-                        let db = rgb_slice[ci + 2] as f32;
-                        rgb_slice[ci] = (r.clamp(0.0, 255.0) * a + dr * inv_a).clamp(0.0, 255.0) as u8;
-                        rgb_slice[ci + 1] = (g.clamp(0.0, 255.0) * a + dg * inv_a).clamp(0.0, 255.0) as u8;
-                        rgb_slice[ci + 2] = (b.clamp(0.0, 255.0) * a + db * inv_a).clamp(0.0, 255.0) as u8;
+            if let Some((s0, s1)) = Self::scanline_dx_span(w0_row, w1_row, w2_row, inv_e, max_dx) {
+                let row = y as usize * self.w;
+                let z_slice = &self.zbuf[row + x0u..=row + x1u];
+                let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+                let dxf = s0 as f32;
+                let mut dx = s0;
+                let end = s1 + 1;
+                if dx + 4 <= end {
+                    let mut w0_v = F32x4::step_from(w0_row + dxf * e0_dx, e0_dx);
+                    let mut w1_v = F32x4::step_from(w1_row + dxf * e1_dx, e1_dx);
+                    let mut w2_v = F32x4::step_from(w2_row + dxf * e2_dx, e2_dx);
+                    let mut z_v = F32x4::step_from(z_row + dxf * dz_dx, dz_dx);
+                    let mut r_v = F32x4::step_from(r_row + dxf * dr_dx, dr_dx);
+                    let mut g_v = F32x4::step_from(g_row + dxf * dg_dx, dg_dx);
+                    let mut b_v = F32x4::step_from(b_row + dxf * db_dx, db_dx);
+                    while dx + 4 <= end {
+                        let inside = w0_v.ge(neg_eps).and(w1_v.ge(neg_eps)).and(w2_v.ge(neg_eps));
+                        let zcur = F32x4::load_slice(&z_slice[dx..dx + 4]);
+                        let mask = inside.and(z_v.lt(zcur)).bitmask();
+                        if mask != 0 {
+                            let ra = r_v.clamp(zero4, c255_4).to_array();
+                            let ga = g_v.clamp(zero4, c255_4).to_array();
+                            let ba = b_v.clamp(zero4, c255_4).to_array();
+                            for lane in 0..4 {
+                                if (mask & (1 << lane)) != 0 {
+                                    let ci = (dx + lane) * 3;
+                                    let dr = rgb_slice[ci] as f32;
+                                    let dg = rgb_slice[ci + 1] as f32;
+                                    let db = rgb_slice[ci + 2] as f32;
+                                    rgb_slice[ci] =
+                                        (ra[lane] * a + dr * inv_a).clamp(0.0, 255.0) as u8;
+                                    rgb_slice[ci + 1] =
+                                        (ga[lane] * a + dg * inv_a).clamp(0.0, 255.0) as u8;
+                                    rgb_slice[ci + 2] =
+                                        (ba[lane] * a + db * inv_a).clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                        w0_v = w0_v + e0_dx4;
+                        w1_v = w1_v + e1_dx4;
+                        w2_v = w2_v + e2_dx4;
+                        z_v = z_v + dz_dx4;
+                        r_v = r_v + dr_dx4;
+                        g_v = g_v + dg_dx4;
+                        b_v = b_v + db_dx4;
+                        dx += 4;
                     }
-                } else if entered {
-                    break;
                 }
-                w0 += e0_dx;
-                w1 += e1_dx;
-                w2 += e2_dx;
-                z += dz_dx;
-                r += dr_dx;
-                g += dg_dx;
-                b += db_dx;
+                if dx < end {
+                    let tf = dx as f32;
+                    let mut w0 = w0_row + tf * e0_dx;
+                    let mut w1 = w1_row + tf * e1_dx;
+                    let mut w2 = w2_row + tf * e2_dx;
+                    let mut z = z_row + tf * dz_dx;
+                    let mut r = r_row + tf * dr_dx;
+                    let mut g = g_row + tf * dg_dx;
+                    let mut b = b_row + tf * db_dx;
+                    while dx < end {
+                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z < z_slice[dx] {
+                            let ci = dx * 3;
+                            let dr = rgb_slice[ci] as f32;
+                            let dg = rgb_slice[ci + 1] as f32;
+                            let db = rgb_slice[ci + 2] as f32;
+                            rgb_slice[ci] =
+                                (r.clamp(0.0, 255.0) * a + dr * inv_a).clamp(0.0, 255.0) as u8;
+                            rgb_slice[ci + 1] =
+                                (g.clamp(0.0, 255.0) * a + dg * inv_a).clamp(0.0, 255.0) as u8;
+                            rgb_slice[ci + 2] =
+                                (b.clamp(0.0, 255.0) * a + db * inv_a).clamp(0.0, 255.0) as u8;
+                        }
+                        w0 += e0_dx;
+                        w1 += e1_dx;
+                        w2 += e2_dx;
+                        z += dz_dx;
+                        r += dr_dx;
+                        g += dg_dx;
+                        b += db_dx;
+                        dx += 1;
+                    }
+                }
             }
             w0_row += e0_dy;
             w1_row += e1_dy;
@@ -596,6 +825,79 @@ mod look_at_camera_tests {
             assert!(count[1] > 100 && count[0] > 4 * count[1], "{count:?}");
         });
     }
+
+    #[test]
+    fn simd_ssao_matches_scalar_reference_bit_for_bit() {
+        let mut mesh = crate::primitives::make_sphere(1.0, 24, 16, 0);
+        let bar = make_box(2.4, 0.4, 0.4, 1);
+        mesh.append_mesh(&bar);
+        render_quad_png_bytes(&mesh, 256).unwrap();
+
+        let (w, h, zbuf, base_rgb) = RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            (fb.w, fb.h, fb.zbuf.clone(), vec![180u8; fb.rgb.len()])
+        });
+        let mut fb_simd = Framebuffer {
+            w,
+            h,
+            rgb: base_rgb.clone(),
+            zbuf: zbuf.clone(),
+        };
+        let mut fb_scalar = Framebuffer {
+            w,
+            h,
+            rgb: base_rgb,
+            zbuf,
+        };
+        let vp = (0, 0, w as i32, h as i32);
+        apply_ssao_and_silhouettes(&mut fb_simd, vp);
+
+        // Scalar reference pass across the entire viewport
+        for y in 1..(h - 1) {
+            let prev = &fb_scalar.zbuf[(y - 1) * w..y * w];
+            let cur = &fb_scalar.zbuf[y * w..(y + 1) * w];
+            let next = &fb_scalar.zbuf[(y + 1) * w..(y + 2) * w];
+            let rgb_row = &mut fb_scalar.rgb[y * w * 3..(y + 1) * w * 3];
+            for x in 1..(w - 1) {
+                let z = cur[x];
+                if z > 1.5 {
+                    continue;
+                }
+                let ns = [
+                    cur[x - 1],
+                    cur[x + 1],
+                    prev[x],
+                    next[x],
+                    prev[x - 1],
+                    prev[x + 1],
+                    next[x - 1],
+                    next[x + 1],
+                ];
+                let max_n = ns.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                let min_n = ns.into_iter().fold(f32::INFINITY, f32::min);
+                let max_dz = z - min_n;
+                let ci = x * 3;
+                if max_n > 1.5 || max_dz > 0.045 {
+                    rgb_row[ci] = ((rgb_row[ci] as u16 * 3 + 150) >> 3) as u8;
+                    rgb_row[ci + 1] = ((rgb_row[ci + 1] as u16 * 3 + 190) >> 3) as u8;
+                    rgb_row[ci + 2] = ((rgb_row[ci + 2] as u16 * 3 + 260) >> 3) as u8;
+                } else if max_dz > 0.0025 {
+                    let mut occl = 0.0f32;
+                    for nz in ns {
+                        let dz = z - nz;
+                        if dz > 0.0025 {
+                            occl += dz;
+                        }
+                    }
+                    let factor = 1.0 - (occl * 2.8).min(0.32);
+                    rgb_row[ci] = (rgb_row[ci] as f32 * factor) as u8;
+                    rgb_row[ci + 1] = (rgb_row[ci + 1] as f32 * factor) as u8;
+                    rgb_row[ci + 2] = (rgb_row[ci + 2] as f32 * factor) as u8;
+                }
+            }
+        }
+        assert_eq!(fb_simd.rgb, fb_scalar.rgb);
+    }
 }
 
 fn render_views_to_png(
@@ -642,7 +944,7 @@ fn render_framebuffer(
     }
 
     let corner_normals = if mesh.smooth_angle_deg.is_some() {
-        Some(mesh.compute_corner_normals())
+        Some(mesh.compute_corner_normals_flat())
     } else {
         None
     };
@@ -706,8 +1008,8 @@ fn render_framebuffer(
         if n.len_sq() <= 1e-18 {
             continue;
         }
-        if let Some(ref all_cn) = corner_normals {
-            let cn = &all_cn[fi];
+        if let Some((ref all_cn, ref cn_offs)) = corner_normals {
+            let cn = &all_cn[cn_offs[fi]..cn_offs[fi + 1]];
             for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
                 let n0 = cn[ca];
                 let n1 = cn[cb];
@@ -1016,7 +1318,7 @@ pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) ->
     w.flush().map_err(|e| e.to_string())
 }
 
-/// Fast branchless screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
+/// Fast 4-wide SIMD screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
 fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
     let x0 = (vp.0 + 1).max(1) as usize;
     let x1 = (vp.2 - 1).min(fb.w as i32 - 1) as usize;
@@ -1027,14 +1329,78 @@ fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
     }
     let w = fb.w;
     let zbuf = &fb.zbuf;
+    let v_1_5 = F32x4::splat(1.5);
+    let v_045 = F32x4::splat(0.045);
+    let v_0025 = F32x4::splat(0.0025);
+    let v_zero = F32x4::splat(0.0);
+    let v_one = F32x4::splat(1.0);
+    let v_2_8 = F32x4::splat(2.8);
+    let v_032 = F32x4::splat(0.32);
+
     for y in y0..y1 {
         let prev = &zbuf[(y - 1) * w..y * w];
         let cur = &zbuf[y * w..(y + 1) * w];
         let next = &zbuf[(y + 1) * w..(y + 2) * w];
         let rgb_row = &mut fb.rgb[y * w * 3..(y + 1) * w * 3];
-        for x in x0..x1 {
+        let mut x = x0;
+        while x + 4 <= x1 {
+            let z = F32x4::load_slice(&cur[x..x + 4]);
+            let fg = v_1_5.ge(z);
+            if !fg.any() {
+                x += 4;
+                continue;
+            }
+            let n0 = F32x4::load_slice(&cur[x - 1..x + 3]);
+            let n1 = F32x4::load_slice(&cur[x + 1..x + 5]);
+            let n2 = F32x4::load_slice(&prev[x..x + 4]);
+            let n3 = F32x4::load_slice(&next[x..x + 4]);
+            let n4 = F32x4::load_slice(&prev[x - 1..x + 3]);
+            let n5 = F32x4::load_slice(&prev[x + 1..x + 5]);
+            let n6 = F32x4::load_slice(&next[x - 1..x + 3]);
+            let n7 = F32x4::load_slice(&next[x + 1..x + 5]);
+
+            let max_n = n0.max(n1).max(n2.max(n3)).max(n4.max(n5).max(n6.max(n7)));
+            let min_n = n0.min(n1).min(n2.min(n3)).min(n4.min(n5).min(n6.min(n7)));
+            let max_dz = z - min_n;
+            let sil_mask = fg.and(max_n.gt(v_1_5).or(max_dz.gt(v_045)));
+            let ao_mask = fg.and(max_dz.gt(v_0025));
+            let any_mask = sil_mask.or(ao_mask).bitmask();
+            if any_mask == 0 {
+                x += 4;
+                continue;
+            }
+            let sil_bits = sil_mask.bitmask();
+            let ao_only_bits = ao_mask.bitmask() & !sil_bits;
+            let factors = if ao_only_bits != 0 {
+                let mut occl = v_zero;
+                for nz in [n0, n1, n2, n3, n4, n5, n6, n7] {
+                    let dz = z - nz;
+                    occl = occl + F32x4::select(dz.gt(v_0025), dz, v_zero);
+                }
+                (v_one - (occl * v_2_8).min(v_032)).to_array()
+            } else {
+                [1.0; 4]
+            };
+            for (lane, &factor) in factors.iter().enumerate() {
+                let bit = 1u8 << lane;
+                if (sil_bits & bit) != 0 {
+                    let ci = (x + lane) * 3;
+                    rgb_row[ci] = ((rgb_row[ci] as u16 * 3 + 150) >> 3) as u8;
+                    rgb_row[ci + 1] = ((rgb_row[ci + 1] as u16 * 3 + 190) >> 3) as u8;
+                    rgb_row[ci + 2] = ((rgb_row[ci + 2] as u16 * 3 + 260) >> 3) as u8;
+                } else if (ao_only_bits & bit) != 0 {
+                    let ci = (x + lane) * 3;
+                    rgb_row[ci] = (rgb_row[ci] as f32 * factor) as u8;
+                    rgb_row[ci + 1] = (rgb_row[ci + 1] as f32 * factor) as u8;
+                    rgb_row[ci + 2] = (rgb_row[ci + 2] as f32 * factor) as u8;
+                }
+            }
+            x += 4;
+        }
+        while x < x1 {
             let z = cur[x];
             if z > 1.5 {
+                x += 1;
                 continue;
             }
             let n0 = cur[x - 1];
@@ -1045,7 +1411,6 @@ fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
             let n5 = prev[x + 1];
             let n6 = next[x - 1];
             let n7 = next[x + 1];
-            // Branchless SIMD-friendly min/max across all 8 neighbors: skips ~85% of flat interior pixels!
             let max_n = n0.max(n1).max(n2.max(n3)).max(n4.max(n5).max(n6.max(n7)));
             let min_n = n0.min(n1).min(n2.min(n3)).min(n4.min(n5).min(n6.min(n7)));
             let max_dz = z - min_n;
@@ -1068,6 +1433,7 @@ fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
                 rgb_row[ci + 1] = (rgb_row[ci + 1] as f32 * factor) as u8;
                 rgb_row[ci + 2] = (rgb_row[ci + 2] as f32 * factor) as u8;
             }
+            x += 1;
         }
     }
 }
@@ -1690,5 +2056,78 @@ mod camera_tests {
             }
             assert!(count[1] > 100 && count[0] > 4 * count[1], "{count:?}");
         });
+    }
+
+    #[test]
+    fn simd_ssao_matches_scalar_reference_bit_for_bit() {
+        let mut mesh = crate::primitives::make_sphere(1.0, 24, 16, 0);
+        let bar = make_box(2.4, 0.4, 0.4, 1);
+        mesh.append_mesh(&bar);
+        render_quad_png_bytes(&mesh, 256).unwrap();
+
+        let (w, h, zbuf, base_rgb) = RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            (fb.w, fb.h, fb.zbuf.clone(), vec![180u8; fb.rgb.len()])
+        });
+        let mut fb_simd = Framebuffer {
+            w,
+            h,
+            rgb: base_rgb.clone(),
+            zbuf: zbuf.clone(),
+        };
+        let mut fb_scalar = Framebuffer {
+            w,
+            h,
+            rgb: base_rgb,
+            zbuf,
+        };
+        let vp = (0, 0, w as i32, h as i32);
+        apply_ssao_and_silhouettes(&mut fb_simd, vp);
+
+        // Scalar reference pass across the entire viewport
+        for y in 1..(h - 1) {
+            let prev = &fb_scalar.zbuf[(y - 1) * w..y * w];
+            let cur = &fb_scalar.zbuf[y * w..(y + 1) * w];
+            let next = &fb_scalar.zbuf[(y + 1) * w..(y + 2) * w];
+            let rgb_row = &mut fb_scalar.rgb[y * w * 3..(y + 1) * w * 3];
+            for x in 1..(w - 1) {
+                let z = cur[x];
+                if z > 1.5 {
+                    continue;
+                }
+                let ns = [
+                    cur[x - 1],
+                    cur[x + 1],
+                    prev[x],
+                    next[x],
+                    prev[x - 1],
+                    prev[x + 1],
+                    next[x - 1],
+                    next[x + 1],
+                ];
+                let max_n = ns.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                let min_n = ns.into_iter().fold(f32::INFINITY, f32::min);
+                let max_dz = z - min_n;
+                let ci = x * 3;
+                if max_n > 1.5 || max_dz > 0.045 {
+                    rgb_row[ci] = ((rgb_row[ci] as u16 * 3 + 150) >> 3) as u8;
+                    rgb_row[ci + 1] = ((rgb_row[ci + 1] as u16 * 3 + 190) >> 3) as u8;
+                    rgb_row[ci + 2] = ((rgb_row[ci + 2] as u16 * 3 + 260) >> 3) as u8;
+                } else if max_dz > 0.0025 {
+                    let mut occl = 0.0f32;
+                    for nz in ns {
+                        let dz = z - nz;
+                        if dz > 0.0025 {
+                            occl += dz;
+                        }
+                    }
+                    let factor = 1.0 - (occl * 2.8).min(0.32);
+                    rgb_row[ci] = (rgb_row[ci] as f32 * factor) as u8;
+                    rgb_row[ci + 1] = (rgb_row[ci + 1] as f32 * factor) as u8;
+                    rgb_row[ci + 2] = (rgb_row[ci + 2] as f32 * factor) as u8;
+                }
+            }
+        }
+        assert_eq!(fb_simd.rgb, fb_scalar.rgb);
     }
 }

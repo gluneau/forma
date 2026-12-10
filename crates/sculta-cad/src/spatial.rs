@@ -185,7 +185,7 @@ pub fn probe_mesh_surface(
     };
 
     let surface = classify_face_surface(mesh, best_face, n_unit);
-    let face_tag = mesh.faces[best_face].tags.first().cloned();
+    let face_tag = mesh.faces[best_face].tags.first().map(|t| t.to_string());
 
     Ok(SurfaceProbeResult {
         part: part_name.to_string(),

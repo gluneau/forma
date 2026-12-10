@@ -11,7 +11,8 @@ Exact interface contracts verified against `wrong-nebula/sculta` `v0.4.6` (`crat
 - **Server identity**: `{ "name": "sculta-mcp", "version": "0.4.6" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
 - **Token budget**: The contributor ceiling is fewer than 800 `o200k` tokens across all four tool definitions.
-- **File-access roots (opt-in)**: start either server with `--root DIR` (repeatable) or `SCULTA_MCP_ROOT=DIR[:DIR]` to confine `eval.out`, `export.path`/`paths`, and `load()`/`import()` files to those folders. Symlinks (including dangling links) are resolved and `..` is collapsed before the check; a request with any path outside the roots is refused whole, before anything is written. Without a root the servers keep their unrestricted behaviour. Recommended whenever an agent can be steered by untrusted content.
+- **File-access roots (opt-in)**: start either server with `--root DIR` (repeatable) or `SCULTA_MCP_ROOT=DIR[:DIR]` to confine `eval.out`, `export.path`/`paths`, and `load()`/`import()` files to those folders. Symlinks (including dangling links) are resolved and `..` is collapsed before the check; a request with any path outside the roots is refused whole, before anything is written. Without a root the servers keep their unrestricted behaviour. The native `sculta-mcp`, `sculta-print --mcp` and `sculta-cad --mcp` exit 2 when a root is blank, a `--root` has no folder, or a root is not an existing folder. Recommended whenever an agent can be steered by untrusted content.
+- **Same roots for `sculta-print --mcp` and `sculta-cad --mcp`**: both accept the same `--root DIR` / `SCULTA_MCP_ROOT` and apply it to every file a tool reads or writes: `input` files, `out` and `heatmap_out`, and `load()`/`import()` inside scripts. Any argument after `--mcp` other than `--root` is a usage error (exit 2), so a typo cannot start an unrestricted server.
 
 ### MCP tools
 

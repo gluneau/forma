@@ -493,7 +493,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             init_uv[pin0] = p0_uv;
             init_uv[pin1] = p1_uv;
 
-            let mut ata: Vec<HashMap<usize, f64>> = vec![HashMap::new(); nf_dof];
+            let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(tris.len() * 32 + nf_dof);
             let mut atb = vec![0.0f64; nf_dof];
 
             for &[i0, i1, i2] in &tris {
@@ -544,35 +544,44 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
                     for &(ra, va) in &terms[..n_terms] {
                         atb[ra] += va * rhs;
                         for &(cb, vb) in &terms[..n_terms] {
-                            *ata[ra].entry(cb).or_insert(0.0) += va * vb;
+                            triplets.push((ra as u32, cb as u32, va * vb));
                         }
                     }
                 }
             }
 
-            let mut inv_diag = vec![1.0f64; nf_dof];
             for r in 0..nf_dof {
-                let d = ata[r].entry(r).or_insert(0.0);
-                *d += 1e-9;
-                inv_diag[r] = 1.0 / (*d);
+                triplets.push((r as u32, r as u32, 1e-9));
+            }
+            // Stable sort preserves exact triangle accumulation order for every `(row, col)` entry.
+            triplets.sort_by_key(|&(r, c, _)| ((r as u64) << 32) | (c as u64));
+
+            let mut inv_diag = vec![1.0f64; nf_dof];
+            let mut row_ptr = vec![0usize; nf_dof + 1];
+            let mut col_idx = Vec::with_capacity(nf_dof * 8);
+            let mut row_val = Vec::with_capacity(nf_dof * 8);
+            let mut ti = 0usize;
+            while ti < triplets.len() {
+                let (r, c, mut sum) = triplets[ti];
+                ti += 1;
+                while ti < triplets.len() && triplets[ti].0 == r && triplets[ti].1 == c {
+                    sum += triplets[ti].2;
+                    ti += 1;
+                }
+                if r == c {
+                    inv_diag[r as usize] = 1.0 / sum;
+                }
+                col_idx.push(c as usize);
+                row_val.push(sum);
+                row_ptr[r as usize + 1] += 1;
+            }
+            for r in 0..nf_dof {
+                row_ptr[r + 1] += row_ptr[r];
             }
             let mut x = vec![0.0f64; nf_dof];
             for (fi, &vi) in free_verts.iter().enumerate() {
                 x[2 * fi] = init_uv[vi][0];
                 x[2 * fi + 1] = init_uv[vi][1];
-            }
-            let mut row_ptr = Vec::with_capacity(nf_dof + 1);
-            let mut col_idx = Vec::with_capacity(nf_dof * 8);
-            let mut row_val = Vec::with_capacity(nf_dof * 8);
-            row_ptr.push(0usize);
-            for row in ata.iter().take(nf_dof) {
-                let mut entries: Vec<(usize, f64)> = row.iter().map(|(&c, &v)| (c, v)).collect();
-                entries.sort_unstable_by_key(|&(c, _)| c);
-                for (c, v) in entries {
-                    col_idx.push(c);
-                    row_val.push(v);
-                }
-                row_ptr.push(col_idx.len());
             }
             let mut ap = vec![0.0f64; nf_dof];
             let matvec_into = |v: &[f64], y: &mut [f64]| {
@@ -1102,8 +1111,16 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
     });
     let mut ord_min: Vec<usize> = (0..n).collect();
     ord_min.sort_by(|&a, &b| {
-        sizes[b].0.min(sizes[b].1).total_cmp(&sizes[a].0.min(sizes[a].1))
-            .then_with(|| sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1)))
+        sizes[b]
+            .0
+            .min(sizes[b].1)
+            .total_cmp(&sizes[a].0.min(sizes[a].1))
+            .then_with(|| {
+                sizes[b]
+                    .0
+                    .max(sizes[b].1)
+                    .total_cmp(&sizes[a].0.max(sizes[a].1))
+            })
     });
     let mut ord_ratio: Vec<usize> = (0..n).collect();
     ord_ratio.sort_by(|&a, &b| {

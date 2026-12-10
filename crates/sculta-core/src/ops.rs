@@ -10,7 +10,7 @@ use crate::curves::{
 };
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
-use crate::mesh::{edge_key, Face, PolyMesh};
+use crate::mesh::{edge_key, Face, PolyMesh, Tag};
 use crate::primitives::make_extrude_2d;
 use crate::selector::{EdgeSelector, FaceSelector};
 use smallvec::{smallvec, SmallVec};
@@ -92,10 +92,11 @@ pub fn extrude_faces(
         }
         if let Some(sr) = out.faces[fi].surface {
             if let Some(base) = out.surfaces.get(sr.id as usize).copied() {
-                let new_id = *shifted_surfs.entry(sr.id).or_insert_with(|| {
-                    out.add_surface(base.translated(offset))
-                });
-                out.faces[fi].surface = Some(crate::analytic::SurfaceRef::new(new_id, sr.same_sense));
+                let new_id = *shifted_surfs
+                    .entry(sr.id)
+                    .or_insert_with(|| out.add_surface(base.translated(offset)));
+                out.faces[fi].surface =
+                    Some(crate::analytic::SurfaceRef::new(new_id, sr.same_sense));
             } else {
                 out.faces[fi].surface = None;
             }
@@ -572,10 +573,9 @@ fn extract_z_prism_footprint(mesh: &PolyMesh) -> Option<ZPrismFootprint> {
             bot_count += 1;
         } else {
             let vertical_face = fnrm.z.abs() < 0.02 || fnrm.len_sq() < 1e-12;
-            let verts_on_caps = f
-                .verts
-                .iter()
-                .all(|&vi| (mesh.verts[vi].z - z0).abs() < z_tol || (mesh.verts[vi].z - z1).abs() < z_tol);
+            let verts_on_caps = f.verts.iter().all(|&vi| {
+                (mesh.verts[vi].z - z0).abs() < z_tol || (mesh.verts[vi].z - z1).abs() < z_tol
+            });
             if !vertical_face || !verts_on_caps {
                 return None;
             }
@@ -1260,10 +1260,14 @@ fn try_bevel_z_rims(
     let z_tol = (1e-4 * h).max(1e-9);
     let xy_tol = (1e-5 * bb.size().x.max(bb.size().y)).max(1e-9);
     let top_faces: Vec<usize> = (0..mesh.faces.len())
-        .filter(|&fi| mesh.face_normal(fi).z > 0.99 && (mesh.face_centroid(fi).z - z1).abs() < z_tol)
+        .filter(|&fi| {
+            mesh.face_normal(fi).z > 0.99 && (mesh.face_centroid(fi).z - z1).abs() < z_tol
+        })
         .collect();
     let bot_faces: Vec<usize> = (0..mesh.faces.len())
-        .filter(|&fi| mesh.face_normal(fi).z < -0.99 && (mesh.face_centroid(fi).z - z0).abs() < z_tol)
+        .filter(|&fi| {
+            mesh.face_normal(fi).z < -0.99 && (mesh.face_centroid(fi).z - z0).abs() < z_tol
+        })
         .collect();
     if top_faces.len() != 1 || bot_faces.len() != 1 {
         return try_bevel_z_rims_footprint(mesh, width, segments, do_top, do_bot, op_id);
@@ -2009,9 +2013,15 @@ fn bevel_general_polyhedron(
         }
         // Check each triangulated sub-triangle of the face using every mapped corner variant.
         for [ia, ib, ic] in mesh.triangulate_face(fi) {
-            let Some(mas) = face_corner_map.get(&(fi, ia)) else { continue };
-            let Some(mbs) = face_corner_map.get(&(fi, ib)) else { continue };
-            let Some(mcs) = face_corner_map.get(&(fi, ic)) else { continue };
+            let Some(mas) = face_corner_map.get(&(fi, ia)) else {
+                continue;
+            };
+            let Some(mbs) = face_corner_map.get(&(fi, ib)) else {
+                continue;
+            };
+            let Some(mcs) = face_corner_map.get(&(fi, ic)) else {
+                continue;
+            };
             let orig_2a = (mesh.verts[ib] - mesh.verts[ia])
                 .cross(mesh.verts[ic] - mesh.verts[ia])
                 .dot(n_orig);
@@ -2205,10 +2215,17 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     let mut face_pts: Vec<Vec3> = Vec::with_capacity(n_faces);
     let mut v_face_sum = vec![Vec3::ZERO; n_verts];
     let mut v_face_cnt = vec![0u32; n_verts];
-    let mut half_edges: Vec<(u64, u32)> = Vec::with_capacity(n_faces * 4);
+    let mut corner_offsets: Vec<usize> = Vec::with_capacity(n_faces + 1);
+    corner_offsets.push(0);
+    for f in &mesh.faces {
+        corner_offsets.push(corner_offsets.last().copied().unwrap_or(0) + f.verts.len());
+    }
+    let total_corners = *corner_offsets.last().unwrap_or(&0);
+    let mut half_edges: Vec<(u64, u32, u32)> = Vec::with_capacity(total_corners);
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let k = f.verts.len();
+        let base = corner_offsets[fi];
         let mut sum = Vec3::ZERO;
         for &vi in &f.verts {
             sum += mesh.verts[vi];
@@ -2222,20 +2239,24 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
             v_face_cnt[vi] += 1;
             if vi != vj {
                 let (u, v) = if vi < vj { (vi, vj) } else { (vj, vi) };
-                half_edges.push((((u as u64) << 32) | (v as u64), fi as u32));
+                half_edges.push((
+                    ((u as u64) << 32) | (v as u64),
+                    fi as u32,
+                    (base + i) as u32,
+                ));
             }
         }
     }
 
-    // 2. Sort half-edges to find unique edges, edge points, and vertex-edge averages (zero HashMaps!)
-    half_edges.sort_unstable_by_key(|&(k, _)| k);
+    // 2. Sort half-edges to find unique edges, edge points, and O(1) corner->edge table (zero HashMaps/binary searches!)
+    half_edges.sort_unstable_by_key(|&(k, _, _)| k);
 
     let mut v_edge_sum = vec![Vec3::ZERO; n_verts];
     let mut v_edge_cnt = vec![0u32; n_verts];
     let mut v_bnd_sum = vec![Vec3::ZERO; n_verts];
     let mut v_bnd_cnt = vec![0u32; n_verts];
 
-    let mut edge_keys: Vec<u64> = Vec::with_capacity(half_edges.len() / 2 + 1);
+    let mut corner_edge: Vec<u32> = vec![u32::MAX; total_corners];
     let mut edge_pts: Vec<Vec3> = Vec::with_capacity(half_edges.len() / 2 + 1);
 
     let mut i = 0;
@@ -2266,8 +2287,11 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
         } else {
             mid
         };
-        edge_keys.push(key);
+        let edge_id = edge_pts.len() as u32;
         edge_pts.push(ep);
+        for item in &half_edges[i..j] {
+            corner_edge[item.2 as usize] = edge_id;
+        }
 
         v_edge_sum[u] += mid;
         v_edge_cnt[u] += 1;
@@ -2282,7 +2306,7 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
         i = j;
     }
 
-    let n_edges = edge_keys.len();
+    let n_edges = edge_pts.len();
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
     out.surfaces = mesh.surfaces.clone();
@@ -2321,31 +2345,20 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     let edge_pt_base = out.verts.len();
     out.verts.extend_from_slice(&edge_pts);
 
-    // 6. Emit one quad per face corner using O(log E) binary search in sorted `edge_keys`
+    // 6. Emit one quad per face corner via O(1) direct `corner_edge` table lookup
     for (fi, f) in mesh.faces.iter().enumerate() {
         let fp_idx = face_pt_base + fi;
+        let base = corner_offsets[fi];
         let k = f.verts.len();
         for ci in 0..k {
             let v_curr = f.verts[ci];
-            let v_next = f.verts[(ci + 1) % k];
-            let v_prev = f.verts[(ci + k - 1) % k];
-            let k_next = if v_curr < v_next {
-                ((v_curr as u64) << 32) | (v_next as u64)
-            } else {
-                ((v_next as u64) << 32) | (v_curr as u64)
-            };
-            let k_prev = if v_prev < v_curr {
-                ((v_prev as u64) << 32) | (v_curr as u64)
-            } else {
-                ((v_curr as u64) << 32) | (v_prev as u64)
-            };
-            if v_curr == v_next || v_prev == v_curr {
+            let idx_next = corner_edge[base + ci];
+            let idx_prev = corner_edge[base + (ci + k - 1) % k];
+            if idx_next == u32::MAX || idx_prev == u32::MAX {
                 continue;
             }
-            let Ok(idx_next) = edge_keys.binary_search(&k_next) else { continue };
-            let Ok(idx_prev) = edge_keys.binary_search(&k_prev) else { continue };
-            let e_next = edge_pt_base + idx_next;
-            let e_prev = edge_pt_base + idx_prev;
+            let e_next = edge_pt_base + idx_next as usize;
+            let e_prev = edge_pt_base + idx_prev as usize;
             let mut nf = Face::new(smallvec![v_curr, e_next, fp_idx, e_prev], f.lineage, op_id);
             nf.tags = f.tags.clone();
             nf.mat_id = f.mat_id;
@@ -2699,7 +2712,7 @@ pub fn array_radial(
 }
 
 /// A decimation triangle: corner vertices, material index, tags.
-type DecTri = ([usize; 3], u16, SmallVec<[String; 2]>);
+type DecTri = ([usize; 3], u16, SmallVec<[Tag; 2]>);
 /// (removed wedge UV, material) -> kept wedge UV, for a collapse that moves corners across a seam.
 type WedgeMap = SmallVec<[([f32; 2], u16, [f32; 2]); 2]>;
 
@@ -2727,7 +2740,7 @@ pub fn decimate_mesh(
     // Skin influences follow collapses (blended by where the new point sits on the edge).
     let skin = mesh.skin.as_ref().filter(|s| s.joints.len() == mesh.verts.len() && s.weights.len() == mesh.verts.len());
     let mut infl: Option<Vec<([u16; 4], [f32; 4])>> = skin.map(|s| s.joints.iter().copied().zip(s.weights.iter().copied()).collect());
-    let mut tris: Vec<([usize; 3], u16, SmallVec<[String; 2]>)> = Vec::new();
+    let mut tris: Vec<([usize; 3], u16, SmallVec<[Tag; 2]>)> = Vec::new();
     // UV-aware mode: every face carries per-corner UVs, so collapses must respect UV seams.
     let has_uv = mesh.faces.iter().all(|f| f.uvs.len() == f.verts.len());
     let mut tri_uv: Vec<[[f32; 2]; 3]> = Vec::new();
@@ -3330,7 +3343,7 @@ pub fn op_vcolor(mesh: &PolyMesh, params: &VColorParams) -> Result<PolyMesh, Str
     };
 
     let corner_normals = if out.smooth_angle_deg.is_some() {
-        Some(out.compute_corner_normals())
+        Some(out.compute_corner_normals_flat())
     } else {
         None
     };
@@ -3353,8 +3366,7 @@ pub fn op_vcolor(mesh: &PolyMesh, params: &VColorParams) -> Result<PolyMesh, Str
             let p = out.verts[vi];
             let n = corner_normals
                 .as_ref()
-                .and_then(|cn| cn.get(fi))
-                .and_then(|fnv| fnv.get(ci))
+                .and_then(|(flat, offs)| flat.get(offs[fi] + ci))
                 .copied()
                 .unwrap_or(face_n);
 

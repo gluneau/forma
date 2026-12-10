@@ -10,14 +10,14 @@
 
 use crate::cnc_dfm::{audit_cnc_mesh, audit_cnc_scene, CncMachine, CncMaterial, CncOptions};
 use crate::fits::{compute_iso_fit, list_metric_fasteners, lookup_metric_fastener};
-use crate::params::{diff_params, eval_with_params, extract_params};
+use crate::params::{diff_params, eval_with_params_with_roots, extract_params};
 use crate::spatial::{probe_mesh_surface, probe_scene_surface, verify_anchors, NamedAnchor};
 use crate::step_import::{import_step_bytes, inspect_step_bytes};
-use crate::{export_scene_to_path, load_cad_path_or_inline, LoadedCadInput};
+use crate::{export_scene_to_path, load_cad_path_or_inline_with_roots, LoadedCadInput};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn tools_list_json() -> Value {
     json!([
@@ -124,6 +124,11 @@ pub fn tools_list_json() -> Value {
 
 /// Run the JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub fn run_stdio_server() -> io::Result<()> {
+    run_stdio_server_with_roots(&[])
+}
+
+/// Run the stdio server with tool file reads and writes limited to `roots` (empty = unrestricted).
+pub fn run_stdio_server_with_roots(roots: &[PathBuf]) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -147,7 +152,7 @@ pub fn run_stdio_server() -> io::Result<()> {
                 continue;
             }
         };
-        if let Some(resp) = handle_request(&req) {
+        if let Some(resp) = handle_request_with_roots(&req, roots) {
             writeln!(out, "{resp}")?;
             out.flush()?;
         }
@@ -157,6 +162,12 @@ pub fn run_stdio_server() -> io::Result<()> {
 
 /// Handle a single JSON-RPC 2.0 request (public for deterministic unit/integration tests).
 pub fn handle_request(req: &Value) -> Option<Value> {
+    handle_request_with_roots(req, &[])
+}
+
+/// Like [`handle_request`], but tool file reads and writes must be under `roots`
+/// (empty = unrestricted).
+pub fn handle_request_with_roots(req: &Value, roots: &[PathBuf]) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -193,7 +204,7 @@ pub fn handle_request(req: &Value) -> Option<Value> {
             let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (payload, is_error) = match dispatch_tool(tool_name, &args) {
+            let (payload, is_error) = match dispatch_tool(tool_name, &args, roots) {
                 Ok(val) => (val, false),
                 Err(msg) => (json!({ "error": msg }), true),
             };
@@ -215,33 +226,43 @@ pub fn handle_request(req: &Value) -> Option<Value> {
     }
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
+fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    roots: &[PathBuf],
+) -> std::result::Result<Value, String> {
     match name {
-        "cad_inspect_step" => tool_inspect_step(args),
-        "cad_import_step" => tool_import_step(args),
-        "cad_cnc_check" => tool_cnc_check(args),
+        "cad_inspect_step" => tool_inspect_step(args, roots),
+        "cad_import_step" => tool_import_step(args, roots),
+        "cad_cnc_check" => tool_cnc_check(args, roots),
         "cad_iso_fit" => tool_iso_fit(args),
-        "cad_params" => tool_params(args),
-        "cad_probe" => tool_probe(args),
+        "cad_params" => tool_params(args, roots),
+        "cad_probe" => tool_probe(args, roots),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
 
-fn load_step_bytes_arg(args: &Value) -> std::result::Result<Vec<u8>, String> {
+fn check_root(roots: &[PathBuf], p: &str, what: &str) -> std::result::Result<(), String> {
+    sculta_core::fs_roots::check_inside_roots(roots, p, what)
+}
+
+fn load_step_bytes_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<Vec<u8>, String> {
     let input = req_str(args, "input")?;
     let trimmed = input.trim();
     if trimmed.starts_with("ISO-10303-21;") {
         return Ok(trimmed.as_bytes().to_vec());
     }
+    check_root(roots, trimmed, "input path")?;
     std::fs::read(Path::new(trimmed)).map_err(|e| format!("failed to read '{trimmed}': {e}"))
 }
 
-fn load_script_text_arg(args: &Value) -> std::result::Result<String, String> {
+fn load_script_text_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
     let input = req_str(args, "input")?;
     let trimmed = input.trim();
     if !trimmed.contains('\n') {
         let p = Path::new(trimmed);
         if p.exists() && p.is_file() {
+            check_root(roots, trimmed, "input path")?;
             return std::fs::read_to_string(p)
                 .map_err(|e| format!("failed to read '{trimmed}': {e}"));
         }
@@ -249,14 +270,17 @@ fn load_script_text_arg(args: &Value) -> std::result::Result<String, String> {
     Ok(input.to_string())
 }
 
-fn tool_inspect_step(args: &Value) -> std::result::Result<Value, String> {
-    let bytes = load_step_bytes_arg(args)?;
+fn tool_inspect_step(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, String> {
+    let bytes = load_step_bytes_arg(args, roots)?;
     let summary = inspect_step_bytes(&bytes).map_err(|e| e.to_string())?;
     serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
-fn tool_import_step(args: &Value) -> std::result::Result<Value, String> {
-    let bytes = load_step_bytes_arg(args)?;
+fn tool_import_step(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, String> {
+    if let Some(out_str) = opt_str(args, "out") {
+        check_root(roots, out_str, "output path")?;
+    }
+    let bytes = load_step_bytes_arg(args, roots)?;
     let imported = import_step_bytes(&bytes).map_err(|e| e.to_string())?;
     let parts: Vec<String> = imported.scene.part_names();
     let exported = if let Some(out_str) = opt_str(args, "out") {
@@ -275,7 +299,7 @@ fn tool_import_step(args: &Value) -> std::result::Result<Value, String> {
     }))
 }
 
-fn tool_cnc_check(args: &Value) -> std::result::Result<Value, String> {
+fn tool_cnc_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, String> {
     let input = req_str(args, "input")?;
     let mut opts = CncOptions::default();
     if let Some(m) = opt_str(args, "machine") {
@@ -290,7 +314,7 @@ fn tool_cnc_check(args: &Value) -> std::result::Result<Value, String> {
     if let Some(s) = args.get("scale_to_mm").and_then(|v| v.as_f64()) {
         opts.scale_to_mm = s;
     }
-    let loaded = load_cad_path_or_inline(input).map_err(|e| e.to_string())?;
+    let loaded = load_cad_path_or_inline_with_roots(input, roots).map_err(|e| e.to_string())?;
     let reports = match loaded {
         LoadedCadInput::Mesh(mesh) => {
             vec![audit_cnc_mesh("part", &mesh, opts).map_err(|e| e.to_string())?]
@@ -327,8 +351,11 @@ fn tool_iso_fit(args: &Value) -> std::result::Result<Value, String> {
     serde_json::to_value(fit).map_err(|e| e.to_string())
 }
 
-fn tool_params(args: &Value) -> std::result::Result<Value, String> {
-    let script = load_script_text_arg(args)?;
+fn tool_params(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, String> {
+    if let Some(out_str) = opt_str(args, "out") {
+        check_root(roots, out_str, "output path")?;
+    }
+    let script = load_script_text_arg(args, roots)?;
     let baseline = extract_params(&script);
     let mut overrides = BTreeMap::new();
     if let Some(obj) = args.get("overrides").and_then(|v| v.as_object()) {
@@ -353,8 +380,8 @@ fn tool_params(args: &Value) -> std::result::Result<Value, String> {
     }
 
     let deltas = diff_params(&baseline, &overrides);
-    let eval_res =
-        eval_with_params(&script, &overrides, enforce_bounds, false).map_err(|e| e.to_string())?;
+    let eval_res = eval_with_params_with_roots(&script, &overrides, enforce_bounds, false, roots)
+        .map_err(|e| e.to_string())?;
     let parts: Vec<String> = eval_res.scene.part_names();
     let exported = if let Some(out_str) = out_opt {
         let view = opt_str(args, "view").unwrap_or("iso");
@@ -374,9 +401,9 @@ fn tool_params(args: &Value) -> std::result::Result<Value, String> {
     }))
 }
 
-fn tool_probe(args: &Value) -> std::result::Result<Value, String> {
+fn tool_probe(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, String> {
     let input = req_str(args, "input")?;
-    let loaded = load_cad_path_or_inline(input).map_err(|e| e.to_string())?;
+    let loaded = load_cad_path_or_inline_with_roots(input, roots).map_err(|e| e.to_string())?;
 
     if let Some(anchors_val) = args.get("anchors") {
         let anchors: Vec<NamedAnchor> = serde_json::from_value(anchors_val.clone())

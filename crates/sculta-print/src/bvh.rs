@@ -1,6 +1,7 @@
-//! Pure-Rust triangle AABB BVH with Möller–Trumbore raycasting,
+//! Pure-Rust 4-wide SIMD triangle AABB BVH with Möller–Trumbore raycasting,
 //! Ericson closest-point surface distance, and AABB overlap queries.
 
+use sculta_core::bvh4::Bvh4;
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::PolyMesh;
 
@@ -13,14 +14,6 @@ pub struct BvhTri {
     pub normal: Vec3,
     pub aabb: Aabb,
     pub centroid: Vec3,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BvhNode {
-    aabb: Aabb,
-    left: u32,
-    right: u32,
-    count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,8 +39,7 @@ pub struct ClosestPointHit {
 
 pub struct TriBvh {
     tris: Vec<BvhTri>,
-    nodes: Vec<BvhNode>,
-    indices: Vec<u32>,
+    bvh: Bvh4,
     root_aabb: Aabb,
 }
 
@@ -92,23 +84,10 @@ impl TriBvh {
             }
         }
 
-        if tris.is_empty() {
-            return Self {
-                tris,
-                nodes: Vec::new(),
-                indices: Vec::new(),
-                root_aabb,
-            };
-        }
-
-        let mut indices: Vec<u32> = (0..tris.len() as u32).collect();
-        let mut nodes = Vec::with_capacity(tris.len() * 2);
-        build_rec(&tris, &mut indices, &mut nodes, 0, tris.len());
-
+        let bvh = Bvh4::build(tris.len(), |i| tris[i].aabb, |i| tris[i].centroid);
         Self {
             tris,
-            nodes,
-            indices,
+            bvh,
             root_aabb,
         }
     }
@@ -145,7 +124,7 @@ impl TriBvh {
         min_t: f64,
         skip_face: Option<usize>,
     ) -> Option<RayHit> {
-        if self.nodes.is_empty() || !origin.is_finite() || !dir.is_finite() {
+        if self.bvh.is_empty() || !origin.is_finite() || !dir.is_finite() {
             return None;
         }
         let len_sq = dir.len_sq();
@@ -162,35 +141,16 @@ impl TriBvh {
         let mut best_t = f64::INFINITY;
         let mut best_hit: Option<RayHit> = None;
 
-        ray_aabb_tmin(origin, d, &self.nodes[0].aabb, best_t, 1e-7)?;
-
-        let mut stack = [0u32; 128];
-        let mut sp = 1usize;
-        stack[0] = 0;
-        let mut overflow: Vec<u32> = Vec::new();
-
-        while sp > 0 || !overflow.is_empty() {
-            let ni = if let Some(v) = overflow.pop() {
-                v as usize
-            } else {
-                sp -= 1;
-                stack[sp] as usize
-            };
-            let node = &self.nodes[ni];
-            if ray_aabb_tmin(origin, d, &node.aabb, best_t, 1e-7).is_none() {
-                continue;
-            }
-            if node.count > 0 {
-                let start = node.left as usize;
-                let end = start + node.count as usize;
-                for &ti_u32 in &self.indices[start..end] {
+        self.bvh
+            .traverse_ray_ordered(origin, d, 1e-7, &mut best_t, |leaf, cur_best_t| {
+                for &ti_u32 in leaf {
                     let ti = ti_u32 as usize;
                     let tri = &self.tris[ti];
                     if Some(tri.face_idx) == skip_face {
                         continue;
                     }
-                    if let Some((t, u, v)) = ray_tri_mt(origin, d, tri, min_t, best_t) {
-                        best_t = t;
+                    if let Some((t, u, v)) = ray_tri_mt(origin, d, tri, min_t, *cur_best_t) {
+                        *cur_best_t = t;
                         best_hit = Some(RayHit {
                             t,
                             point: origin + d * t,
@@ -202,60 +162,31 @@ impl TriBvh {
                         });
                     }
                 }
-            } else {
-                let l = node.left;
-                let r = node.right;
-                let tl = ray_aabb_tmin(origin, d, &self.nodes[l as usize].aabb, best_t, 1e-7);
-                let tr = ray_aabb_tmin(origin, d, &self.nodes[r as usize].aabb, best_t, 1e-7);
-                match (tl, tr) {
-                    (Some(dl), Some(dr)) => {
-                        let (far, near) = if dl < dr { (r, l) } else { (l, r) };
-                        push_node(&mut stack, &mut sp, &mut overflow, far);
-                        push_node(&mut stack, &mut sp, &mut overflow, near);
-                    }
-                    (Some(_), None) => push_node(&mut stack, &mut sp, &mut overflow, l),
-                    (None, Some(_)) => push_node(&mut stack, &mut sp, &mut overflow, r),
-                    (None, None) => {}
-                }
-            }
-        }
+            });
 
         best_hit
     }
 
     pub fn closest_point(&self, p: Vec3) -> Option<ClosestPointHit> {
-        if self.nodes.is_empty() || !p.is_finite() {
+        if self.bvh.is_empty() || !p.is_finite() {
             return None;
         }
         let mut best_d2 = f64::INFINITY;
         let mut best_hit: Option<ClosestPointHit> = None;
+        let query = Aabb { min: p, max: p };
 
-        let mut stack = [0u32; 128];
-        let mut sp = 1usize;
-        stack[0] = 0;
-        let mut overflow: Vec<u32> = Vec::new();
-
-        while sp > 0 || !overflow.is_empty() {
-            let ni = if let Some(v) = overflow.pop() {
-                v as usize
-            } else {
-                sp -= 1;
-                stack[sp] as usize
-            };
-            let node = &self.nodes[ni];
-            if point_aabb_dist_sq(p, &node.aabb) >= best_d2 {
-                continue;
-            }
-            if node.count > 0 {
-                let start = node.left as usize;
-                let end = start + node.count as usize;
-                for &ti_u32 in &self.indices[start..end] {
+        self.bvh
+            .traverse_closest(&query, &mut best_d2, false, |leaf, cur_best_d2| {
+                for &ti_u32 in leaf {
                     let ti = ti_u32 as usize;
                     let tri = &self.tris[ti];
+                    if point_aabb_dist_sq(p, &tri.aabb) >= *cur_best_d2 {
+                        continue;
+                    }
                     let cp = closest_pt_on_tri(p, tri.v0, tri.v1, tri.v2);
                     let d2 = (cp - p).len_sq();
-                    if d2 < best_d2 {
-                        best_d2 = d2;
+                    if d2 < *cur_best_d2 {
+                        *cur_best_d2 = d2;
                         best_hit = Some(ClosestPointHit {
                             dist_sq: d2,
                             dist: d2.sqrt(),
@@ -266,22 +197,8 @@ impl TriBvh {
                         });
                     }
                 }
-            } else {
-                let l = node.left;
-                let r = node.right;
-                let dl = point_aabb_dist_sq(p, &self.nodes[l as usize].aabb);
-                let dr = point_aabb_dist_sq(p, &self.nodes[r as usize].aabb);
-                if dl < best_d2 && dr < best_d2 {
-                    let (far, near) = if dl < dr { (r, l) } else { (l, r) };
-                    push_node(&mut stack, &mut sp, &mut overflow, far);
-                    push_node(&mut stack, &mut sp, &mut overflow, near);
-                } else if dl < best_d2 {
-                    push_node(&mut stack, &mut sp, &mut overflow, l);
-                } else if dr < best_d2 {
-                    push_node(&mut stack, &mut sp, &mut overflow, r);
-                }
-            }
-        }
+                false
+            });
 
         best_hit
     }
@@ -292,172 +209,14 @@ impl TriBvh {
 
     pub fn query_aabb(&self, query: &Aabb, eps: f64, out: &mut Vec<usize>) {
         out.clear();
-        if self.nodes.is_empty() || !query.is_valid() || eps.is_nan() {
-            return;
-        }
-        if eps < 0.0
-            && !((query.min.x - eps) <= (query.max.x + eps)
-                && (query.min.y - eps) <= (query.max.y + eps)
-                && (query.min.z - eps) <= (query.max.z + eps))
-        {
-            return;
-        }
-        let mut stack = [0u32; 128];
-        let mut sp = 1usize;
-        stack[0] = 0;
-        let mut overflow: Vec<u32> = Vec::new();
-
-        while sp > 0 || !overflow.is_empty() {
-            let ni = if let Some(v) = overflow.pop() {
-                v as usize
-            } else {
-                sp -= 1;
-                stack[sp] as usize
-            };
-            let node = &self.nodes[ni];
-            if !node.aabb.overlaps(query, eps) {
-                continue;
-            }
-            if node.count > 0 {
-                let start = node.left as usize;
-                let end = start + node.count as usize;
-                for &ti_u32 in &self.indices[start..end] {
-                    let ti = ti_u32 as usize;
-                    if self.tris[ti].aabb.overlaps(query, eps) {
-                        out.push(ti);
-                    }
+        self.bvh.for_each_aabb_overlap(query, eps, |leaf| {
+            for &ti_u32 in leaf {
+                let ti = ti_u32 as usize;
+                if self.tris[ti].aabb.overlaps(query, eps) {
+                    out.push(ti);
                 }
-            } else {
-                push_node(&mut stack, &mut sp, &mut overflow, node.left);
-                push_node(&mut stack, &mut sp, &mut overflow, node.right);
             }
-        }
-    }
-}
-
-#[inline]
-fn push_node(stack: &mut [u32; 128], sp: &mut usize, overflow: &mut Vec<u32>, node: u32) {
-    if *sp < stack.len() {
-        stack[*sp] = node;
-        *sp += 1;
-    } else {
-        overflow.push(node);
-    }
-}
-
-fn build_rec(
-    tris: &[BvhTri],
-    indices: &mut [u32],
-    nodes: &mut Vec<BvhNode>,
-    start: usize,
-    end: usize,
-) -> u32 {
-    let mut aabb = Aabb::empty();
-    let mut cmin = Vec3::splat(f64::INFINITY);
-    let mut cmax = Vec3::splat(f64::NEG_INFINITY);
-    for &idx in &indices[start..end] {
-        let t = &tris[idx as usize];
-        aabb.include(t.aabb.min);
-        aabb.include(t.aabb.max);
-        cmin = cmin.min(t.centroid);
-        cmax = cmax.max(t.centroid);
-    }
-
-    let count = end - start;
-    let node_idx = nodes.len() as u32;
-    if count <= 4 {
-        nodes.push(BvhNode {
-            aabb,
-            left: start as u32,
-            right: 0,
-            count: count as u32,
         });
-        return node_idx;
-    }
-
-    let ext = cmax - cmin;
-    let axis = if ext.x >= ext.y && ext.x >= ext.z {
-        0
-    } else if ext.y >= ext.z {
-        1
-    } else {
-        2
-    };
-    let split = 0.5
-        * (match axis {
-            0 => cmin.x + cmax.x,
-            1 => cmin.y + cmax.y,
-            _ => cmin.z + cmax.z,
-        });
-
-    let mut i = start;
-    let mut j = end;
-    while i < j {
-        let c = tris[indices[i] as usize].centroid;
-        let val = match axis {
-            0 => c.x,
-            1 => c.y,
-            _ => c.z,
-        };
-        if val < split {
-            i += 1;
-        } else {
-            j -= 1;
-            indices.swap(i, j);
-        }
-    }
-    let mid = if i == start || i == end {
-        start + count / 2
-    } else {
-        i
-    };
-
-    nodes.push(BvhNode {
-        aabb,
-        left: 0,
-        right: 0,
-        count: 0,
-    });
-    let left_idx = build_rec(tris, indices, nodes, start, mid);
-    let right_idx = build_rec(tris, indices, nodes, mid, end);
-    nodes[node_idx as usize].left = left_idx;
-    nodes[node_idx as usize].right = right_idx;
-    node_idx
-}
-
-#[inline]
-fn ray_aabb_tmin(origin: Vec3, dir: Vec3, bb: &Aabb, best_t: f64, pad: f64) -> Option<f64> {
-    let mut tmin = 0.0f64;
-    let mut tmax = best_t;
-
-    let pairs = [
-        (origin.x, dir.x, bb.min.x, bb.max.x),
-        (origin.y, dir.y, bb.min.y, bb.max.y),
-        (origin.z, dir.z, bb.min.z, bb.max.z),
-    ];
-    for (o, d, bmin, bmax) in pairs {
-        if d.abs() < 1e-15 {
-            if o < bmin - pad || o > bmax + pad {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / d;
-            let mut t0 = (bmin - pad - o) * inv;
-            let mut t1 = (bmax + pad - o) * inv;
-            if t0 > t1 {
-                std::mem::swap(&mut t0, &mut t1);
-            }
-            tmin = tmin.max(t0);
-            tmax = tmax.min(t1);
-            if tmin > tmax {
-                return None;
-            }
-        }
-    }
-    if tmin <= best_t {
-        Some(tmin)
-    } else {
-        None
     }
 }
 

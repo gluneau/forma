@@ -19,6 +19,7 @@ use sculta_core::Scene;
 use sculta_lang::{eval_script, Dialect};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// Structured metadata for one top-level scalar parameter in a `.sculta` script.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,9 +214,22 @@ pub fn eval_with_params(
     enforce_bounds: bool,
     strict_manifold: bool,
 ) -> Result<ParamEvalResult> {
+    eval_with_params_with_roots(script, overrides, enforce_bounds, strict_manifold, &[])
+}
+
+/// Like [`eval_with_params`], but `load()`/`import()` inside the script may only read files
+/// under `roots` (empty = unrestricted).
+pub fn eval_with_params_with_roots(
+    script: &str,
+    overrides: &BTreeMap<String, f64>,
+    enforce_bounds: bool,
+    strict_manifold: bool,
+    roots: &[PathBuf],
+) -> Result<ParamEvalResult> {
     let (schema, rewritten_script) = apply_param_overrides(script, overrides, enforce_bounds)?;
     let mut scene = Scene::new();
     scene.strict_manifold = strict_manifold;
+    scene.set_fs_import_roots(roots.to_vec());
     eval_script(&mut scene, Dialect::Pipe, &rewritten_script).map_err(CadError::Lang)?;
     if scene.part_names().is_empty() {
         return Err(CadError::InvalidGeometry(

@@ -3,10 +3,10 @@
 //! - `section_z(mesh, z)`: exact 2D horizontal cross-section area, perimeter, loop count, and bounds
 //! - `align_mesh` & `place_on_mesh`: relational placement eliminating manual offset arithmetic.
 
+use crate::bvh4::Bvh4;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 use std::f64::consts::PI;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,212 +270,72 @@ pub(crate) fn point_inside_triangles(tris: impl Iterator<Item = [Vec3; 3]>, p: V
     (sum / (4.0 * PI)).abs() > 0.5
 }
 
-struct SpatialBvhNode {
-    aabb: Aabb,
-    left: u32,
-    right: u32,
-    count: u32,
-}
-
-/// Compact flat binary AABB-BVH for O(log N) closest-surface, point-distance, and overlap queries.
-struct SpatialBvh {
-    nodes: Vec<SpatialBvhNode>,
-    indices: Vec<u32>,
-}
+/// Compact 4-wide SIMD AABB-BVH for O(log N) closest-surface, point-distance, and overlap queries.
+struct SpatialBvh(Bvh4);
 
 impl SpatialBvh {
     fn build(tris: &[FastTri]) -> Self {
-        let n = tris.len();
-        if n == 0 {
-            return Self {
-                nodes: Vec::new(),
-                indices: Vec::new(),
-            };
-        }
-        let mut indices: Vec<u32> = (0..n as u32).collect();
-        let mut nodes = Vec::with_capacity(n / 2 + 2);
-        Self::build_rec(tris, &mut indices, &mut nodes, 0, n);
-        Self { nodes, indices }
-    }
-
-    fn build_rec(
-        tris: &[FastTri],
-        indices: &mut [u32],
-        nodes: &mut Vec<SpatialBvhNode>,
-        start: usize,
-        end: usize,
-    ) -> u32 {
-        let mut aabb = Aabb::empty();
-        let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for &idx in &indices[start..end] {
-            let t = &tris[idx as usize];
-            aabb.min = aabb.min.min(t.aabb.min);
-            aabb.max = aabb.max.max(t.aabb.max);
-            let c = (t.aabb.min + t.aabb.max) * 0.5;
-            cmin = cmin.min(c);
-            cmax = cmax.max(c);
-        }
-        let count = end - start;
-        let node_idx = nodes.len() as u32;
-        nodes.push(SpatialBvhNode {
-            aabb,
-            left: start as u32,
-            right: 0,
-            count: count as u32,
-        });
-        if count <= 8 {
-            return node_idx;
-        }
-        let ext = cmax - cmin;
-        let axis = if ext.x >= ext.y && ext.x >= ext.z {
-            0
-        } else if ext.y >= ext.z {
-            1
-        } else {
-            2
-        };
-        let mid = start + count / 2;
-        indices[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
-            let ta = &tris[a as usize].aabb;
-            let tb = &tris[b as usize].aabb;
-            let (va, vb) = match axis {
-                0 => (ta.min.x + ta.max.x, tb.min.x + tb.max.x),
-                1 => (ta.min.y + ta.max.y, tb.min.y + tb.max.y),
-                _ => (ta.min.z + ta.max.z, tb.min.z + tb.max.z),
-            };
-            va.total_cmp(&vb).then_with(|| a.cmp(&b))
-        });
-        let left = Self::build_rec(tris, indices, nodes, start, mid);
-        let right = Self::build_rec(tris, indices, nodes, mid, end);
-        nodes[node_idx as usize].left = left;
-        nodes[node_idx as usize].right = right;
-        nodes[node_idx as usize].count = 0;
-        node_idx
+        Self(Bvh4::build(
+            tris.len(),
+            |i| tris[i].aabb,
+            |i| tris[i].aabb.min + tris[i].aabb.max,
+        ))
     }
 
     /// Branch-and-bound closest triangle search against `ta`, updating `best` in place.
     /// Returns `true` if exact contact (`d2 == 0.0`) is found.
     fn closest_to_tri(&self, tris_b: &[FastTri], ta: &FastTri, best: &mut (f64, Vec3, Vec3)) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        let root_d2 = aabb_dist_sq(&ta.aabb, &self.nodes[0].aabb);
-        if root_d2 >= best.0 {
-            return false;
-        }
-        let mut stack: SmallVec<[(u32, f64); 64]> = SmallVec::new();
-        stack.push((0, root_d2));
-        while let Some((ni, node_d2)) = stack.pop() {
-            if node_d2 >= best.0 {
-                continue;
-            }
-            let node = &self.nodes[ni as usize];
-            if node.count > 0 {
-                let s = node.left as usize;
-                let e = s + node.count as usize;
-                for &bi in &self.indices[s..e] {
-                    let tb = &tris_b[bi as usize];
-                    let lb = aabb_dist_sq(&ta.aabb, &tb.aabb);
-                    if lb >= best.0 {
-                        continue;
-                    }
-                    if lb == 0.0 {
-                        if let Some(p) = piercing_point(&ta.v, &tb.v).or_else(|| piercing_point(&tb.v, &ta.v)) {
-                            *best = (0.0, p, p);
-                            return true;
-                        }
-                    }
-                    let cand = tri_tri_closest(&ta.v, &tb.v);
-                    if cand.0 < best.0 {
-                        *best = cand;
-                        if best.0 == 0.0 {
-                            return true;
-                        }
+        let mut best_d2 = best.0;
+        self.0.traverse_closest(&ta.aabb, &mut best_d2, false, |leaf, cur_best_d2| {
+            for &bi in leaf {
+                let tb = &tris_b[bi as usize];
+                let lb = aabb_dist_sq(&ta.aabb, &tb.aabb);
+                if lb >= *cur_best_d2 {
+                    continue;
+                }
+                if lb == 0.0 {
+                    if let Some(p) =
+                        piercing_point(&ta.v, &tb.v).or_else(|| piercing_point(&tb.v, &ta.v))
+                    {
+                        *best = (0.0, p, p);
+                        *cur_best_d2 = 0.0;
+                        return true;
                     }
                 }
-            } else {
-                let dl = aabb_dist_sq(&ta.aabb, &self.nodes[node.left as usize].aabb);
-                let dr = aabb_dist_sq(&ta.aabb, &self.nodes[node.right as usize].aabb);
-                // Push farther child first so closer child pops first and tightens `best.0` immediately.
-                if dl <= dr {
-                    if dr < best.0 {
-                        stack.push((node.right, dr));
-                    }
-                    if dl < best.0 {
-                        stack.push((node.left, dl));
-                    }
-                } else {
-                    if dl < best.0 {
-                        stack.push((node.left, dl));
-                    }
-                    if dr < best.0 {
-                        stack.push((node.right, dr));
+                let cand = tri_tri_closest(&ta.v, &tb.v);
+                if cand.0 < *cur_best_d2 {
+                    *best = cand;
+                    *cur_best_d2 = cand.0;
+                    if *cur_best_d2 == 0.0 {
+                        return true;
                     }
                 }
             }
-        }
-        false
+            false
+        })
     }
 
     fn query_overlap(&self, q: &Aabb, out: &mut Vec<u32>) {
-        out.clear();
-        if self.nodes.is_empty() || aabb_dist_sq(q, &self.nodes[0].aabb) > 0.0 {
-            return;
-        }
-        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
-        stack.push(0);
-        while let Some(ni) = stack.pop() {
-            let node = &self.nodes[ni as usize];
-            if aabb_dist_sq(q, &node.aabb) > 0.0 {
-                continue;
-            }
-            if node.count > 0 {
-                let s = node.left as usize;
-                let e = s + node.count as usize;
-                out.extend_from_slice(&self.indices[s..e]);
-            } else {
-                stack.push(node.left);
-                stack.push(node.right);
-            }
-        }
+        self.0.query_aabb(q, 0.0, out);
     }
 
     /// Returns `true` if point `p` is within `<= max_d2` squared distance of any triangle in `tris`.
     fn point_within_dist_sq(&self, tris: &[FastTri], p: Vec3, max_d2: f64) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
         let pbb = Aabb { min: p, max: p };
-        if aabb_dist_sq(&pbb, &self.nodes[0].aabb) > max_d2 {
-            return false;
-        }
-        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
-        stack.push(0);
-        while let Some(ni) = stack.pop() {
-            let node = &self.nodes[ni as usize];
-            if aabb_dist_sq(&pbb, &node.aabb) > max_d2 {
-                continue;
-            }
-            if node.count > 0 {
-                let s = node.left as usize;
-                let e = s + node.count as usize;
-                for &ti in &self.indices[s..e] {
-                    let t = &tris[ti as usize];
-                    if aabb_dist_sq(&pbb, &t.aabb) > max_d2 {
-                        continue;
-                    }
-                    let q = closest_pt_on_tri(p, t.v[0], t.v[1], t.v[2]);
-                    if (p - q).len_sq() <= max_d2 {
-                        return true;
-                    }
+        let mut limit = max_d2;
+        self.0.traverse_closest(&pbb, &mut limit, true, |leaf, _| {
+            for &ti in leaf {
+                let t = &tris[ti as usize];
+                if aabb_dist_sq(&pbb, &t.aabb) > max_d2 {
+                    continue;
                 }
-            } else {
-                stack.push(node.left);
-                stack.push(node.right);
+                let q = closest_pt_on_tri(p, t.v[0], t.v[1], t.v[2]);
+                if (p - q).len_sq() <= max_d2 {
+                    return true;
+                }
             }
-        }
-        false
+            false
+        })
     }
 }
 

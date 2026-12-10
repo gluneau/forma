@@ -25,7 +25,8 @@ pub enum CapStyle {
 
 const TOOL_LINEAGE: u64 = 1 << 48;
 
-fn has_uvs(m: &PolyMesh) -> bool {
+/// True when every face of `m` carries one UV per corner (the case [`textured_boolean`] preserves).
+pub fn has_uvs(m: &PolyMesh) -> bool {
     !m.faces.is_empty() && m.faces.iter().all(|f| f.uvs.len() == f.verts.len())
 }
 
@@ -323,7 +324,7 @@ pub fn mirror_keep(mesh: &PolyMesh, axis: char, keep_negative: bool, op_id: u32)
         }
         p
     };
-    type HalfFace = (SmallVec<[usize; 4]>, Vec<[f32; 2]>, u16, SmallVec<[String; 2]>, u64);
+    type HalfFace = (SmallVec<[usize; 4]>, Vec<[f32; 2]>, u16, SmallVec<[crate::mesh::Tag; 2]>, u64);
     let mut half: Vec<HalfFace> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         for tri in mesh.triangulate_face_corners(fi) {

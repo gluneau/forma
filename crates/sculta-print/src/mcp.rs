@@ -8,12 +8,14 @@ use crate::profiles::{
     list_printers, MaterialProfile, PrinterProfile,
 };
 use crate::units::{UnitMode, UnitScale};
-use crate::{load_input_or_inline, parse_tech, LoadedInput, PrintError, DEFAULT_PRINTER_ID};
+use crate::{
+    load_input_or_inline_with_roots, parse_tech, LoadedInput, PrintError, DEFAULT_PRINTER_ID,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn tools_list_json() -> Value {
     json!([
@@ -209,7 +211,7 @@ struct CommonResolved {
     material: &'static MaterialProfile,
 }
 
-fn resolve_common(args: &Value) -> std::result::Result<CommonResolved, String> {
+fn resolve_common(args: &Value, roots: &[PathBuf]) -> std::result::Result<CommonResolved, String> {
     let input = opt_str_arg(args, &["input", "path", "file", "code", "script"])?
         .ok_or_else(|| "missing 'input' string".to_string())?;
     let printer_id = opt_str_arg(args, &["printer", "printer_id", "profile"])?.unwrap_or(DEFAULT_PRINTER_ID);
@@ -226,7 +228,7 @@ fn resolve_common(args: &Value) -> std::result::Result<CommonResolved, String> {
     };
     let scale_mult = opt_f64_arg(args, "scale")?;
 
-    let loaded = load_input_or_inline(input).map_err(|e| e.to_string())?;
+    let loaded = load_input_or_inline_with_roots(input, roots).map_err(|e| e.to_string())?;
     let unit_scale = loaded
         .resolve_units_and_scale(unit_mode, scale_mult)
         .map_err(|e| e.to_string())?;
@@ -242,9 +244,18 @@ fn resolve_common(args: &Value) -> std::result::Result<CommonResolved, String> {
     })
 }
 
-fn handle_print_check(args: &Value) -> std::result::Result<String, String> {
-    let resolved = resolve_common(args)?;
+/// Refuse the whole call, before anything is read or written, if any output is outside the roots.
+fn check_out_paths(roots: &[PathBuf], paths: &[Option<&String>]) -> std::result::Result<(), String> {
+    for p in paths.iter().flatten() {
+        sculta_core::fs_roots::check_inside_roots(roots, p, "output path")?;
+    }
+    Ok(())
+}
+
+fn handle_print_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
     let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
+    check_out_paths(roots, &[heatmap_out.as_ref()])?;
+    let resolved = resolve_common(args, roots)?;
 
     let report = resolved
         .loaded_mm
@@ -268,10 +279,11 @@ fn handle_print_check(args: &Value) -> std::result::Result<String, String> {
     serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_print_prep(args: &Value) -> std::result::Result<String, String> {
-    let resolved = resolve_common(args)?;
+fn handle_print_prep(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
     let out_path = opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out")?.map(str::to_string);
     let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
+    check_out_paths(roots, &[out_path.as_ref(), heatmap_out.as_ref()])?;
+    let resolved = resolve_common(args, roots)?;
 
     let (oriented, mut orient_res) = resolved
         .loaded_mm
@@ -319,12 +331,13 @@ fn handle_print_prep(args: &Value) -> std::result::Result<String, String> {
     serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_print_export(args: &Value) -> std::result::Result<String, String> {
+fn handle_print_export(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
     let out_path = opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out")?
         .ok_or_else(|| "missing 'out' path".to_string())?
         .to_string();
+    check_out_paths(roots, &[Some(&out_path)])?;
     let orient = opt_bool_arg(args, "orient", false)?;
-    let resolved = resolve_common(args)?;
+    let resolved = resolve_common(args, roots)?;
 
     let target = if orient {
         resolved
@@ -387,20 +400,30 @@ fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_tool_call(name: &str, args: &Value) -> std::result::Result<String, String> {
+fn handle_tool_call(
+    name: &str,
+    args: &Value,
+    roots: &[PathBuf],
+) -> std::result::Result<String, String> {
     if !args.is_object() {
         return Err("'arguments' must be an object".into());
     }
     match name {
-        "print_check" => handle_print_check(args),
-        "print_prep" => handle_print_prep(args),
-        "print_export" => handle_print_export(args),
+        "print_check" => handle_print_check(args, roots),
+        "print_prep" => handle_print_prep(args, roots),
+        "print_export" => handle_print_export(args, roots),
         "print_profiles" => handle_print_profiles(args),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
 
 pub fn handle_jsonrpc_value(req: &Value) -> Option<Value> {
+    handle_jsonrpc_value_with_roots(req, &[])
+}
+
+/// Like [`handle_jsonrpc_value`], but tool file reads and writes must be under `roots`
+/// (empty = unrestricted).
+pub fn handle_jsonrpc_value_with_roots(req: &Value, roots: &[PathBuf]) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -463,7 +486,7 @@ pub fn handle_jsonrpc_value(req: &Value) -> Option<Value> {
                 Some(v) => v.clone(),
             };
             let (is_err, text) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_tool_call(name, &args)
+                handle_tool_call(name, &args, roots)
             })) {
                 Ok(Ok(text)) => (false, text),
                 Ok(Err(e)) => (true, format!("ERR: {e}")),
@@ -498,6 +521,11 @@ pub fn handle_jsonrpc_value(req: &Value) -> Option<Value> {
 }
 
 pub fn handle_jsonrpc_request(line: &str) -> Option<String> {
+    handle_jsonrpc_request_with_roots(line, &[])
+}
+
+/// Like [`handle_jsonrpc_request`], with file access limited to `roots` (empty = unrestricted).
+pub fn handle_jsonrpc_request_with_roots(line: &str, roots: &[PathBuf]) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -516,10 +544,15 @@ pub fn handle_jsonrpc_request(line: &str) -> Option<String> {
             return Some(err.to_string());
         }
     };
-    handle_jsonrpc_value(&req).map(|v| v.to_string())
+    handle_jsonrpc_value_with_roots(&req, roots).map(|v| v.to_string())
 }
 
 pub fn run_mcp_stdio() -> crate::Result<()> {
+    run_mcp_stdio_with_roots(&[])
+}
+
+/// Run the stdio server with file access limited to `roots` (empty = unrestricted).
+pub fn run_mcp_stdio_with_roots(roots: &[PathBuf]) -> crate::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
 
@@ -529,7 +562,7 @@ pub fn run_mcp_stdio() -> crate::Result<()> {
         if n == 0 {
             break;
         }
-        if let Some(resp) = handle_jsonrpc_request(&line) {
+        if let Some(resp) = handle_jsonrpc_request_with_roots(&line, roots) {
             let mut out = io::BufWriter::new(stdout.lock());
             writeln!(out, "{resp}")?;
             out.flush()?;

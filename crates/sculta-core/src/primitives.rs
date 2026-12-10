@@ -108,6 +108,9 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         let fb = m.add_face(bot_rev, op_id, Some("bottom"));
         let sb = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, -hz), -Vec3::Z));
         m.faces[fb].surface = Some(SurfaceRef::new(sb, true));
+        if m.faces.len() >= 64 {
+            m.add_certificates(true, true);
+        }
         return m;
     }
 
@@ -140,6 +143,9 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         let ft = m.add_face(top_f, op_id, Some("top"));
         let st = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, hz), Vec3::Z));
         m.faces[ft].surface = Some(SurfaceRef::new(st, true));
+        if m.faces.len() >= 64 {
+            m.add_certificates(true, true);
+        }
         return m;
     }
 
@@ -194,6 +200,9 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
     let ft = m.add_face(top_f, op_id, Some("top"));
     let st = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, hz), Vec3::Z));
     m.faces[ft].surface = Some(SurfaceRef::new(st, true));
+    if m.faces.len() >= 64 {
+        m.add_certificates(true, true);
+    }
     m
 }
 
@@ -248,6 +257,9 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
             f.surface = Some(sr);
         }
     }
+    if m.faces.len() >= 64 {
+        m.add_certificates(true, true);
+    }
     m
 }
 
@@ -290,6 +302,9 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usi
         for f in &mut m.faces {
             f.surface = Some(sr);
         }
+    }
+    if m.faces.len() >= 64 {
+        m.add_certificates(major_r > minor_r + 1e-9, true);
     }
     m
 }
@@ -1395,7 +1410,13 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
     if !unsupported.is_empty() {
         let list: Vec<String> = unsupported
             .iter()
-            .map(|c| if c.is_control() { format!("'{}'", c.escape_default()) } else { format!("'{c}'") })
+            .map(|c| {
+                if c.is_control() {
+                    format!("'{}'", c.escape_default())
+                } else {
+                    format!("'{c}'")
+                }
+            })
             .collect();
         return Err(format!(
             "text3d: unsupported character(s) {} (the built-in font has A-Z, 0-9, space and - . _ : only)",

@@ -20,120 +20,10 @@ use std::time::Instant;
 /// Empty = unrestricted (previous behaviour).
 static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
-const MAX_SYMLINK_HOPS: usize = 40;
-
-/// Resolve symlinks (including dangling links) on the path and its ancestors so neither
-/// existing nor newly-created files can escape `--root`.
-fn canonical_path(p: &Path) -> Result<PathBuf, String> {
-    let mut abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(p)
-    };
-    for _ in 0..MAX_SYMLINK_HOPS {
-        let mut cur = abs.as_path();
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        let next = loop {
-            if let Ok(real) = std::fs::canonicalize(cur) {
-                let mut out = real;
-                for part in tail.iter().rev() {
-                    out.push(part);
-                }
-                return Ok(normalize_lexically(&out));
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(cur) {
-                if meta.file_type().is_symlink() {
-                    let target = std::fs::read_link(cur)
-                        .map_err(|e| format!("ERR: cannot read symlink '{}': {e}", cur.display()))?;
-                    let mut next = if target.is_absolute() {
-                        target
-                    } else {
-                        cur.parent().unwrap_or_else(|| Path::new("")).join(target)
-                    };
-                    for part in tail.iter().rev() {
-                        next.push(part);
-                    }
-                    break normalize_lexically(&next);
-                }
-            }
-            match (cur.parent(), cur.components().next_back()) {
-                (Some(parent), Some(std::path::Component::Normal(name))) => {
-                    tail.push(name.to_os_string());
-                    cur = parent;
-                }
-                (Some(parent), Some(std::path::Component::ParentDir)) => {
-                    tail.push(std::ffi::OsString::from(".."));
-                    cur = parent;
-                }
-                (Some(parent), Some(std::path::Component::CurDir)) => {
-                    cur = parent;
-                }
-                _ => return Ok(normalize_lexically(&abs)),
-            }
-        };
-        abs = next;
-    }
-    Err(format!(
-        "ERR: path '{}' exceeds symlink resolution limit",
-        p.display()
-    ))
-}
-
-/// Collapse `.` and `..` that remain in the not-yet-existing tail of a path.
-fn normalize_lexically(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn parse_roots_from<I, S>(args: I, env_root: Option<String>) -> Vec<PathBuf>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut raw: Vec<String> = Vec::new();
-    let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        let s = arg.as_ref();
-        if s == "--root" {
-            if let Some(val) = iter.next() {
-                raw.push(val.as_ref().to_string());
-            }
-        } else if let Some(rest) = s.strip_prefix("--root=") {
-            raw.push(rest.to_string());
-        }
-    }
-    if let Some(env) = env_root {
-        raw.extend(std::env::split_paths(&env).map(|p| p.to_string_lossy().into_owned()));
-    }
-    raw.iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| canonical_path(Path::new(s)).unwrap_or_else(|_| normalize_lexically(Path::new(s))))
-        .collect()
-}
+use sculta_core::fs_roots::parse_roots_from;
 
 fn check_inside_roots(roots: &[PathBuf], p: &str, what: &str) -> Result<(), String> {
-    if roots.is_empty() {
-        return Ok(());
-    }
-    let real = canonical_path(Path::new(p))?;
-    if roots.iter().any(|root| real.starts_with(root)) {
-        return Ok(());
-    }
-    let list: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
-    Err(format!(
-        "ERR: {what} '{p}' is outside the allowed --root folder(s): {}",
-        list.join(", ")
-    ))
+    sculta_core::fs_roots::check_inside_roots(roots, p, what).map_err(|e| format!("ERR: {e}"))
 }
 
 fn check_out_paths(paths: &[String]) -> Result<(), String> {
@@ -865,7 +755,14 @@ fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> io::Result<Frame> {
 
 fn main() {
     let log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
-    let roots = parse_roots_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_ROOT").ok());
+    // A blank, bare or missing --root stops the server: dropping it would start with no limit.
+    let roots = match parse_roots_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_ROOT").ok()) {
+        Ok(roots) => roots,
+        Err(e) => {
+            eprintln!("ERR: {e}");
+            std::process::exit(2);
+        }
+    };
     let _ = ROOTS.set(roots.clone());
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1009,7 +906,7 @@ mod tests {
         let outside = base.join("outside");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        let roots = parse_roots_from(["--root", root.to_str().unwrap()], None);
+        let roots = parse_roots_from(["--root", root.to_str().unwrap()], None).unwrap();
         assert_eq!(roots.len(), 1);
         let inside = root.join("nested").join("a.stl");
         assert!(check_inside_roots(&roots, inside.to_str().unwrap(), "output path").is_ok());
@@ -1061,7 +958,7 @@ mod tests {
         assert!(after_reset.text.contains("outside the allowed --root"), "{}", after_reset.text);
 
         assert!(check_inside_roots(&[], abs_out.to_str().unwrap(), "output path").is_ok());
-        assert!(parse_roots_from(Vec::<String>::new(), None).is_empty());
+        assert!(parse_roots_from(Vec::<String>::new(), None).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 

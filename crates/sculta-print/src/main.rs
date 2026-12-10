@@ -66,7 +66,7 @@ fn print_help() {
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
-           sculta-print --mcp\n\
+           sculta-print --mcp [--root DIR]...   (or SCULTA_MCP_ROOT=DIR[:DIR]) limit MCP file access to DIR\n\
            sculta-print --version\n\
            sculta-print --help",
         env!("CARGO_PKG_VERSION")
@@ -791,10 +791,12 @@ fn run() -> Result<ExitCode, CliErr> {
             Ok(ExitCode::Ok)
         }
         "--mcp" => {
-            if args.len() > 1 {
-                return Err(CliErr::usage("--mcp does not take extra arguments"));
-            }
-            mcp::run_mcp_stdio()?;
+            let roots = sculta_core::fs_roots::parse_mcp_root_args(
+                &args[1..],
+                std::env::var(sculta_core::fs_roots::ROOT_ENV).ok(),
+            )
+            .map_err(CliErr::usage)?;
+            mcp::run_mcp_stdio_with_roots(&roots)?;
             Ok(ExitCode::Ok)
         }
         "check" => run_check(&args[1..]),

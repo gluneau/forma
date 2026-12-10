@@ -324,3 +324,122 @@ fn cli_binary_fit_and_hardware_json_succeed() {
     assert_eq!(hw_json["size"], "M4");
     assert_eq!(hw_json["tap_drill_mm"], 3.3);
 }
+
+#[test]
+fn mcp_root_limits_reads_writes_and_load() {
+    use std::path::PathBuf;
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("cad_mcp_root_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let tet = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+    std::fs::write(root.join("tet.obj"), tet).unwrap();
+    std::fs::write(outside.join("tet.obj"), tet).unwrap();
+    std::fs::write(outside.join("part.sculta"), "p = box(10, 10, 10)\n").unwrap();
+    std::fs::write(
+        outside.join("part.step"),
+        "ISO-10303-21;\nEND-ISO-10303-21;\n",
+    )
+    .unwrap();
+    let p = |d: &PathBuf, f: &str| d.join(f).to_str().unwrap().to_string();
+    let roots = vec![std::fs::canonicalize(&root).unwrap()];
+    let call = |name: &str, args: serde_json::Value| -> (bool, String) {
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+        let resp = mcp::handle_request_with_roots(&req, &roots).expect("response");
+        (
+            resp["result"]["isError"].as_bool().unwrap(),
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    };
+    let script = "p = box(10, 10, 10)";
+    let refused = [
+        call(
+            "cad_params",
+            json!({ "input": script, "out": p(&outside, "a.glb") }),
+        ),
+        call(
+            "cad_params",
+            json!({ "input": script, "out": p(&root, "../outside/b.glb") }),
+        ),
+        call(
+            "cad_params",
+            json!({ "input": p(&outside, "part.sculta"), "out": p(&root, "c.glb") }),
+        ),
+        call(
+            "cad_import_step",
+            json!({ "input": p(&outside, "part.step"), "out": p(&root, "d.glb") }),
+        ),
+        call(
+            "cad_import_step",
+            json!({ "input": "ISO-10303-21;\nEND-ISO-10303-21;", "out": p(&outside, "e.glb") }),
+        ),
+        call(
+            "cad_inspect_step",
+            json!({ "input": p(&outside, "part.step") }),
+        ),
+        call("cad_cnc_check", json!({ "input": p(&outside, "tet.obj") })),
+        call(
+            "cad_probe",
+            json!({ "input": format!("p = load(\"{}\")", p(&outside, "tet.obj")), "point": [1, 1, 0] }),
+        ),
+        call(
+            "cad_params",
+            json!({ "input": format!("p = load(\"{}\")", p(&outside, "tet.obj")), "out": p(&root, "f.glb") }),
+        ),
+    ];
+    for (i, (is_err, text)) in refused.iter().enumerate() {
+        assert!(*is_err, "call {} should be refused: {text}", i + 1);
+        assert!(
+            text.contains("outside the allowed --root"),
+            "call {}: {text}",
+            i + 1
+        );
+    }
+    let mut outside_files: Vec<_> = std::fs::read_dir(&outside)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    outside_files.sort();
+    assert_eq!(
+        outside_files,
+        ["part.sculta", "part.step", "tet.obj"],
+        "nothing may be written outside the root"
+    );
+    assert!(
+        std::fs::read_dir(&root).unwrap().count() == 1,
+        "refused calls must write nothing"
+    );
+
+    // Everything inside the root still works, load() included.
+    let (is_err, text) = call(
+        "cad_params",
+        json!({ "input": format!("p = load(\"{}\")", p(&root, "tet.obj")), "out": p(&root, "g.glb") }),
+    );
+    assert!(!is_err, "{text}");
+    assert!(root.join("g.glb").is_file());
+    let (is_err, text) = call("cad_cnc_check", json!({ "input": p(&root, "tet.obj") }));
+    assert!(!is_err, "{text}");
+
+    // Without a root the server keeps its unrestricted behaviour.
+    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "cad_params", "arguments": { "input": script, "out": p(&outside, "h.glb") } } });
+    let resp = mcp::handle_request(&req).unwrap();
+    assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+    assert!(outside.join("h.glb").is_file());
+
+    // A mistyped flag must fail instead of starting an unrestricted server.
+    let typo = std::process::Command::new(env!("CARGO_BIN_EXE_sculta-cad"))
+        .args(["--mcp", "--roots", root.to_str().unwrap()])
+        .env_remove("SCULTA_MCP_ROOT")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(typo.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&base);
+}
